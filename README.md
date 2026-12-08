@@ -1,6 +1,28 @@
-# eArcNG: real eARC soundbar volume on LG webOS
+<p align="center">
+  <img src="app/largeIcon.png" width="120" height="120" alt="eArcNG Logo" />
+</p>
 
-**English** · [Русский](README.ru.md)
+<h1 align="center">eArcNG for LG webOS</h1>
+
+<p align="center">
+  <b>Real eARC/ARC soundbar volume on LG webOS Smart TVs (HDMI-CEC)</b><br>
+  System LG volume indicator (QML patch) or floating OLED-friendly overlay — always showing the true value reported by your soundbar.
+</p>
+
+<p align="center">
+  <a href="https://github.com/emoorpheus/eArcNG/releases/latest"><img src="https://img.shields.io/badge/release-v1.1.2-0EA5E9.svg?style=flat-square" alt="Latest Release" /></a>
+  <img src="https://img.shields.io/badge/webOS-%E2%89%A410.x%20QML%20%7C%20Overlay-brightgreen.svg?style=flat-square" alt="Supported webOS" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square" alt="License" /></a>
+  <img src="https://img.shields.io/badge/lang-English%20%7C%20%D0%A0%D1%83%D1%81%D1%81%D0%BA%D0%B8%D0%B9-orange.svg?style=flat-square" alt="Languages" />
+</p>
+
+<p align="center">
+  <a href="README.ru.md"><b>🇷🇺 Читать документацию на русском языке</b></a>
+</p>
+
+---
+
+## 🌟 Overview
 
 eArcNG (NG: Next-Gen) combines two MIT-licensed projects:
 
@@ -24,7 +46,9 @@ Sony HT-A8000 (eARC, logical address 5, reports volume 0…100 1:1). Both modes:
 changes made from the Sony app are shown too; in `ui native` the system indicator shows the real number and bar
 right on key press, with native timings.
 
-## Features
+---
+
+## ✨ Features
 
 * **`ui native`**: the real number in the system indicator (trk501's method, own code). No second window, no
   app-launch delay: the indicator appears immediately on key press and hides as usual.
@@ -59,11 +83,24 @@ right on key press, with native timings.
 * **`report`**: one command collects everything a GitHub issue needs (model, firmware, check, status, log; no TV
   address), and there is an issue form for it (see [Report a problem](#report-a-problem)).
 
-![System indicator (ui native): the LG indicator shows the soundbar's volume (here 1) over the eArcNG settings screen; a screenshot from OLED65M59LA](docs/native.jpg)
+<table align="center" width="100%">
+  <tr>
+    <td width="50%" align="center"><b>System Indicator (<code>ui native</code>)</b></td>
+    <td width="50%" align="center"><b>Overlay Badge (<code>ui overlay</code>)</b></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/native.jpg" width="100%" alt="System indicator (ui native) on OLED65M59LA" /></td>
+    <td align="center"><img src="docs/badge.jpg" width="100%" alt="Overlay badge: 22, 100 on a light background, mute" /></td>
+  </tr>
+  <tr>
+    <td align="center"><i>The LG indicator shows the soundbar's volume (here 1) over the eArcNG settings screen; captured on OLED65M59LA</i></td>
+    <td align="center"><i>badge: 22, 100 on a light background, mute; right: mock-up of the native ARC column</i></td>
+  </tr>
+</table>
 
-![badge: 22, 100 on a light background, mute; right: mock-up of the native ARC column](docs/badge.jpg)
+---
 
-## Why native is faster and more accurate
+## ⚡ Why Native Is Faster and More Accurate
 
 Measured from overlay-mode telemetry on this TV (`tests/fixtures/overlay-telemetry-m59la.log`):
 
@@ -76,7 +113,9 @@ The overlay is a separate web app: every appearance after hiding is an app launc
 native "+/−". The system indicator appears on key press by itself, without launching anything. Its number
 updates when the soundbar reply arrives (~0.25 s after the press); until then the previous real value is shown.
 
-## How `ui native` works
+---
+
+## 🧩 How `ui native` Works
 
 ```
  Remote ─ Vol± ─► TV: counter +1 (cause volumeUp) ──► system indicator appears (patch: does NOT take this number)
@@ -118,7 +157,9 @@ Safeguards:
 At boot the `95-cec-volume-bridge` hook applies the patch in the background (like trk501: the UI restarts once,
 a few seconds after the TV starts); until then the overlay is shown.
 
-## Architecture
+---
+
+## ⚙️ Architecture
 
 ```
  LG remote ── Vol± ──► LG CEC stack ── 05:44:41/42/43 ──►  Sony HT-A8000 (logical address 5)
@@ -146,7 +187,9 @@ Tap guard (trk501's idea): the TV sends `05:44:41`/`42` (pressed). If the key is
 via evdev and sends `05:45` immediately. If the key is held longer than 0.35 s, it is a hold: the bridge does not
 interfere. 0.6 s after a series of presses the bridge sends `05:71` <Give Audio Status> and gets a final value.
 
-## Contents
+---
+
+## 📂 Contents
 
 ```
 backend/cec_volume_bridge.py   backend (Python 3.6+, stdlib only); --probe, --print-config, --replay
@@ -165,7 +208,9 @@ tests/                         tests without a TV (run-all.sh), TV telemetry, QM
 .github/ISSUE_TEMPLATE/        issue form for compatibility reports (the output of `report`)
 ```
 
-## Requirements
+---
+
+## 📋 Requirements
 
 * A rooted TV (webOS Homebrew Channel, root SSH access).
 * `python3` on the TV, SIMPLINK (HDMI-CEC) enabled, sound output via HDMI eARC/ARC.
@@ -173,7 +218,9 @@ tests/                         tests without a TV (run-all.sh), TV telemetry, QM
 
 Nikolay1243's eARC Volume Overlay is not needed: `install` puts eArcNG's own app on the TV.
 
-## Step 0. Check the TV (changes nothing)
+---
+
+## 🔍 Step 0. Check the TV (changes nothing)
 
 In the examples, replace `root@TV` with `root@<TV-IP>`. If your SSH key for the TV is not the default one,
 set it once: `export SSH_KEY=~/.ssh/id_rsa_webos`.
@@ -199,7 +246,9 @@ The last line is a trial QML patch on copies in a temporary directory (nothing i
 * `native OSD: applicable - …`: `ui native` fits this firmware;
 * `native OSD: not applicable - <reason>`: the overlay stays.
 
-## Step 1. Dry run (installs nothing)
+---
+
+## 🧪 Step 1. Dry Run (installs nothing)
 
 ```bash
 ./tools/earcng.sh root@TV try 2>&1 | tee try.log
@@ -209,14 +258,18 @@ The backend runs from `/tmp` in dry-run mode for `TRY_SECONDS` (default 90) seco
 the overlay; instead it prints `PUBLISH {...}` and `dry-run: would send 05:45`. Logs have milliseconds and the
 "key press → soundbar reply" latency.
 
-## Step 2. Scale calibration
+---
+
+## 📏 Step 2. Scale Calibration
 
 The bridge shows `round(raw*scale) + offset + offset file`, clamped to `0..max`. The byte after `7A`: bit7 =
 mute, bits 0-6 = volume (`RX507A16` = 22, `RX507A96` = 22 muted, `7F` = unknown). The HT-A8000 reports 0…100
 1:1, nothing to configure. For other soundbars: `--max 50`, `--scale 0.5 --max 50`, `--offset -2`.
 In `ui native` the same value goes into the TV counter.
 
-## Step 3. Install (overlay)
+---
+
+## 🚀 Step 3. Install (overlay)
 
 ```bash
 ./tools/earcng.sh root@TV install
@@ -240,7 +293,10 @@ On the TV, open **eArcNG** from the app list (a custom launcher may need it adde
 
 Re-running `install` updates the files and the app; `args` and the `ui` mode are kept.
 
-## Install from Homebrew Channel (1.1.0)
+---
+
+<a id="install-from-homebrew-channel-110"></a>
+## 📦 Install from Homebrew Channel (1.1.0)
 
 The way without a PC. Checked on one TV (OLED65M59LA, webOS 10.3.0, Homebrew Channel 0.7.3) with a test
 repository on the local network: the list with the icon, the details page, INSTALL, **Install** on the settings
@@ -270,7 +326,9 @@ every key press.
 
 Both ways put the same app on the TV (same id and package layout, the backend inside).
 
-## Step 4. System indicator (`ui native`, webOS ≤ 10.x)
+---
+
+## 🖥️ Step 4. System Indicator (`ui native`, webOS ≤ 10.x)
 
 ```bash
 ./tools/earcng.sh root@TV ui          # current mode + trial patch
@@ -286,7 +344,9 @@ would show a stale number. "Enable" applies it again. `ui native` while the brid
 choice; the patch is applied on "Enable". The same switch is on the TV itself: the System / Overlay buttons on
 the [settings screen](#settings-screen).
 
-## Step 5. Overlay settings
+---
+
+## 🎨 Step 5. Overlay Settings
 
 ```bash
 ./tools/earcng.sh root@TV args --variant pill        # validate, save, restart
@@ -317,7 +377,11 @@ Flags are validated before writing (`--print-config`). A typo or an abbreviation
 
 The display mode is set with the `ui` command (file `/home/root/cec-volume/ui`), not via `args`.
 
-![Pill and ring at center-right; right: mock-up of the native ARC column](docs/variants.jpg)
+<p align="center">
+  <img src="docs/variants.jpg" width="85%" alt="Pill and ring at center-right" />
+  <br>
+  <i>Pill and ring at center-right; right: mock-up of the native ARC column</i>
+</p>
 
 Sizes and colors are `:root` variables in `app/overlay.css` (`--badge-size`, `--badge-bg`, `--badge-number`,
 `--osd-center-side`, `--osd-top/--osd-side/--osd-bottom`, `--osd-w/--osd-h` etc.); `install` puts the edited
@@ -328,12 +392,19 @@ luna-send -n 1 luna://com.webos.applicationManager/launch \
   '{"id":"com.github.emoorpheus.earcng","params":{"src":"preview","volume":22}}'
 ```
 
-## Settings screen
+---
+
+<a id="settings-screen"></a>
+## 🎛️ Settings Screen
 
 Open **eArcNG** from the app list. Pure black background (unlit OLED pixels), thin lines, no bright
 fills.
 
-![Settings screen: running with the indicator choice (Russian and English TV language), confirmation, switching](docs/setup.jpg)
+<p align="center">
+  <img src="docs/setup.jpg" width="90%" alt="Settings screen in Russian and English" />
+  <br>
+  <i>Settings screen: running with the indicator choice (Russian and English TV language), confirmation, switching</i>
+</p>
 
 * The ring shows the bridge state: colored = running (the line below tells where the number is shown: system
   indicator or overlay), grey = disabled or not installed yet (with **Install**), red = stopped, or not installed
@@ -360,7 +431,10 @@ fills.
 * Remote: left/right move between the buttons, down/up between the buttons and the indicator choice, OK
   presses, Back closes. Any arrow cancels a pending confirmation.
 
-## Language
+---
+
+<a id="language"></a>
+## 🌍 Language
 
 The settings screen (open **eArcNG** from the app list) follows the TV menu language:
 
@@ -373,7 +447,9 @@ Where the language comes from, in order: `webOSSystem.locale`, `PalmSystem.local
 it when the app is allowed to read it. The language is checked every time the settings screen opens, so after
 changing the TV language just open the app again. Error details from the TV stay in English.
 
-## Troubleshooting
+---
+
+## 🔧 Troubleshooting
 
 ```bash
 ./tools/earcng.sh root@TV status     # state, python3, /dev/cec*, args, ui, qml, log tail, last error
@@ -400,7 +476,10 @@ changing the TV language just open the app again. Error details from the TV stay
   the app is not installed either): install it with `install` from the PC or with **Install** on the settings
   screen of the eArcNG app; `status` prints `missing` then.
 
-## Report a problem
+---
+
+<a id="report-a-problem"></a>
+## 🐛 Report a Problem
 
 Whether it works or not on your TV, a report helps (other TVs, soundbars and firmware are not tested yet):
 
@@ -414,7 +493,9 @@ to the clipboard on macOS and prints the link to the issue form
 ([new report](https://github.com/emoorpheus/earcng/issues/new?template=report.yml)). The TV address is not
 included; read the text before posting. Nothing on the TV is changed.
 
-## Uninstall
+---
+
+## 🗑️ Uninstall
 
 ```bash
 ./tools/earcng.sh root@TV uninstall   # removes the QML patch, the hook and the eArcNG app
@@ -422,7 +503,9 @@ included; read the text before posting. Nothing on the TV is changed.
 
 If eARC Volume Overlay is still installed, `uninstall` turns its hook 91 (`watcher.js`) back on.
 
-## Tests (no TV needed)
+---
+
+## ✅ Tests (no TV needed)
 
 ```bash
 BUSYBOX=/path/to/busybox BASH32=/path/to/bash-3.2 tests/run-all.sh
@@ -470,7 +553,9 @@ is built with `FEATURE_PREFER_APPLETS` and is rejected by `tests/test_shell.sh`.
 
 CI (`.github/workflows/tests.yml`) runs `tests/run-all.sh` with `REQUIRE_ALL=1` (a skipped suite counts as a failure).
 
-## Limitations
+---
+
+## ⚠️ Limitations
 
 * `ui native` has been tested on one TV (OLED65M59LA, 10.3.0). trk501's replacements target webOS ≤ 10.x with QML
   (trk501 reports it working on 10.3.1/10.3.2); `check` (the `native OSD:` line) tells whether they fit other
@@ -507,7 +592,9 @@ CI (`.github/workflows/tests.yml`) runs `tests/run-all.sh` with `REQUIRE_ALL=1` 
   confirmation, cancel, the screen reopening with the result) have been checked on one TV (OLED65M59LA, 10.3.0, with
   the Hearth launcher: the reopened screen stays on top); other TVs and launchers not yet.
 
-## Credits & license
+---
+
+## 📜 Credits & License
 
 eArcNG by [emoorpheus](https://github.com/emoorpheus). Built on:
 
