@@ -365,6 +365,7 @@
     var focused = document.activeElement;
     toggle.textContent = t(st.install ? 'install' : st.on ? 'disable' : 'enable');
     toggle.setAttribute('aria-disabled', busy);
+    $('test').setAttribute('aria-disabled', String(st.kind === 'busy' && st.key !== 'checking'));
     update.hidden = !st.update;
     update.setAttribute('aria-disabled', busy);
     if (update.hidden && focused === update) toggle.focus();
@@ -491,7 +492,10 @@
     if (st.kind === 'busy' || !st.update) return;
     runSetup('activate', 'updating');
   };
-  $('test').onclick = function () { demo(0); };
+  $('test').onclick = function () {
+    if (st.kind === 'busy' && st.key !== 'checking') return;
+    demo(0);
+  };
   $('ui-native').onclick = function () { pickMode('native'); };
   $('ui-overlay').onclick = function () { pickMode('overlay'); };
   var ROWS = [['toggle', 'test', 'update'], ['ui-native', 'ui-overlay']];

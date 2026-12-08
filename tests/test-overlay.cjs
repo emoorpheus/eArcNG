@@ -852,4 +852,20 @@ assert.match(html, /<title>eArcNG<\/title>/);
 assert.match(read('backend/cec_volume_bridge.py'), new RegExp('^DEFAULT_APP_ID = "' + APP_ID.replace(/\./g, '\\.') + '"$', 'm'), 'мост запускает eArcNG');
 assert.match(read('backend/remote-setup.sh'), new RegExp('^APP_ID=\\$\\{APP_ID:-' + APP_ID.replace(/\./g, '\\.') + '\\}$', 'm'));
 assert.ok(read('tools/earcng.sh').includes('/' + APP_ID + '/appinfo.json'), 'preflight ищет eArcNG');
+
+// 14. кнопка «Тест» заблокирована во время действия (installing/switching/...), но доступна при checking
+{
+  let holdCb = null;
+  setup({ palm: 'ru-RU', exec: (cmd, cb) => { holdCb = cb; } });
+  assert.equal(el.test.attrs['aria-disabled'], 'false', 'во время checking «Тест» доступен');
+  holdCb(null, RUN_B);
+  el.toggle.onclick();
+  assert.equal(el.hero.attrs['data-state'], 'busy');
+  assert.equal(el.test.attrs['aria-disabled'], 'true', 'во время disabling «Тест» заблокирован');
+  el.test.onclick();
+  assert.equal(doc.body.className, 'setup-mode', 'во время действия «Тест» не переключает экран в overlay-mode');
+  holdCb(null, 'disabled\n');
+  assert.equal(el.test.attrs['aria-disabled'], 'false');
+}
+
 console.log('overlay lifecycle tests: ALL PASSED');

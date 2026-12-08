@@ -128,6 +128,7 @@ cmd_apply() {
 	# интерфейс не поднялся: оригинал назад и больше не пытаться автоматически (как trk501)
 	umount "$VOL" 2>/dev/null
 	umount "$VIEW" 2>/dev/null
+	rm -rf "$TMP"
 	systemctl restart surface-manager 2>/dev/null
 	mkdir -p "$DIR" && touch "$DIR/no-native"
 	note "surface-manager did not come back - patch removed, native mode disabled"

@@ -42,7 +42,8 @@ def run(*args):
 class IpkTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
-        self.info = json.load(open(os.path.join(APP, "appinfo.json")))
+        with open(os.path.join(APP, "appinfo.json")) as f:
+            self.info = json.load(f)
         self.app_id, self.version = self.info["id"], self.info["version"]
 
     def tearDown(self):
@@ -58,7 +59,8 @@ class IpkTest(unittest.TestCase):
 
     def test_app_identity(self):
         self.assertEqual(self.app_id, "com.github.emoorpheus.earcng")
-        bridge = open(os.path.join(ROOT, "backend", "cec_volume_bridge.py")).read()
+        with open(os.path.join(ROOT, "backend", "cec_volume_bridge.py")) as f:
+            bridge = f.read()
         self.assertEqual(self.version, re.search(r'^VERSION = "(.*)"$', bridge, re.M).group(1))
         self.assertEqual(run("info", APP).stdout.strip(), "%s %s" % (self.app_id, self.version))
 
@@ -114,16 +116,19 @@ class IpkTest(unittest.TestCase):
         copy = os.path.join(self.tmp, "app")
         shutil.copytree(APP, copy)
         for junk in (".DS_Store", "._index.html"):
-            open(os.path.join(copy, junk), "w").write("junk")
+            with open(os.path.join(copy, junk), "w") as f:
+                f.write("junk")
         os.makedirs(os.path.join(copy, ".git"))
-        open(os.path.join(copy, ".git", "x"), "w").write("x")
+        with open(os.path.join(copy, ".git", "x"), "w") as f:
+            f.write("x")
         self.assertEqual(self.build(copy, "b.ipk"), a, "same bytes; macOS ._*/.DS_Store and dot dirs are skipped")
 
     def test_subdirectories(self):
         copy = os.path.join(self.tmp, "app")
         shutil.copytree(APP, copy)
         os.makedirs(os.path.join(copy, "img", "x"))
-        open(os.path.join(copy, "img", "x", "a.png"), "wb").write(b"\x89PNG")
+        with open(os.path.join(copy, "img", "x", "a.png"), "wb") as f:
+            f.write(b"\x89PNG")
         data_tgz = ar_members(self.build(copy))[2]["data"]
         with tarfile.open(fileobj=io.BytesIO(data_tgz)) as t:
             names = t.getnames()
@@ -136,7 +141,8 @@ class IpkTest(unittest.TestCase):
     def test_same(self):
         inst = os.path.join(self.tmp, "installed")
         shutil.copytree(APP, inst)
-        open(os.path.join(inst, "index.html.stock"), "w").write("extra files do not matter")
+        with open(os.path.join(inst, "index.html.stock"), "w") as f:
+            f.write("extra files do not matter")
         self.assertEqual(run("same", APP, inst).returncode, 0)
         with open(os.path.join(inst, "overlay.js"), "a") as f:
             f.write("//")
@@ -151,7 +157,9 @@ class IpkTest(unittest.TestCase):
         out = os.path.join(self.tmp, "with.ipk")
         r = run("build", APP, out, backend)
         self.assertEqual(r.returncode, 0, r.stderr)
-        data_tgz = ar_members(open(out, "rb").read())[2]["data"]
+        with open(out, "rb") as f:
+            raw_out = f.read()
+        data_tgz = ar_members(raw_out)[2]["data"]
         apps = "./usr/palm/applications/%s/" % self.app_id
         with tarfile.open(fileobj=io.BytesIO(data_tgz)) as t:
             names = t.getnames()
@@ -163,8 +171,11 @@ class IpkTest(unittest.TestCase):
             d = apps + "backend" if apps + "backend" in names else apps + "backend/"
             self.assertLess(names.index(d), names.index(apps + "backend/cec_volume_bridge.py"), "directory first")
             self.assertFalse([n for n in names if "__pycache__" in n or n.endswith(".pyc")])
-        r2 = run("build", APP, os.path.join(self.tmp, "with2.ipk"), backend)
-        self.assertEqual(open(os.path.join(self.tmp, "with2.ipk"), "rb").read(), open(out, "rb").read(), "reproducible")
+        out2 = os.path.join(self.tmp, "with2.ipk")
+        r2 = run("build", APP, out2, backend)
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        with open(out2, "rb") as f:
+            self.assertEqual(f.read(), raw_out, "reproducible")
         # same: с бэкендом сравниваются и файлы backend/
         inst = os.path.join(self.tmp, "installed")
         shutil.copytree(APP, inst)
@@ -185,7 +196,8 @@ class IpkTest(unittest.TestCase):
         app2 = os.path.join(self.tmp, "app2")
         shutil.copytree(APP, app2)
         os.makedirs(os.path.join(app2, "backend"))
-        open(os.path.join(app2, "backend", "x"), "w").write("x")
+        with open(os.path.join(app2, "backend", "x"), "w") as f:
+            f.write("x")
         r = run("build", app2, os.path.join(self.tmp, "y.ipk"), backend)
         self.assertEqual(r.returncode, 1)
         self.assertIn("already has a backend/ directory", r.stderr)
@@ -196,12 +208,14 @@ class IpkTest(unittest.TestCase):
         r = run("build", bad, os.path.join(self.tmp, "x.ipk"))
         self.assertEqual(r.returncode, 1)
         self.assertIn("appinfo.json", r.stderr)
-        json.dump({"id": "a.b", "version": "1.0.0", "title": "T", "main": "index.html"}, open(os.path.join(bad, "appinfo.json"), "w"))
+        with open(os.path.join(bad, "appinfo.json"), "w") as f:
+            json.dump({"id": "a.b", "version": "1.0.0", "title": "T", "main": "index.html"}, f)
         r = run("build", bad, os.path.join(self.tmp, "x.ipk"))
         self.assertEqual(r.returncode, 1)
         self.assertIn("main file 'index.html' not found", r.stderr)
         self.assertFalse(os.path.exists(os.path.join(self.tmp, "x.ipk")))
-        json.dump({"id": "a.b", "title": "T", "main": "index.html"}, open(os.path.join(bad, "appinfo.json"), "w"))
+        with open(os.path.join(bad, "appinfo.json"), "w") as f:
+            json.dump({"id": "a.b", "title": "T", "main": "index.html"}, f)
         self.assertIn("'version' is missing", run("info", bad).stderr)
         self.assertEqual(run("bogus").returncode, 2)
 

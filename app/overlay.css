@@ -1,7 +1,7 @@
 /* overlay.css - OSD громкости в стиле webOS (1920x1080).
  * badge (по умолчанию): круг рядом с нативным индикатором ARC «+ / динамик / −» у правой кромки;
- *   размеры/цвета - по присланному описанию StarfishVolume.qml (bgCircle 96px #373A41 @0.5, число #E6E5E5
- *   с тенью #b3000000); с файлом прошивки не сверено.
+ *   размеры/цвета - по StarfishVolume.qml (bgCircle 96px #373A41 @0.5, число #E6E5E5
+ *   с тенью #b3000000).
  * pill / ring: прежние варианты (токены LG Enact Sandstone).
  * Всё, что может понадобиться подогнать под вашу прошивку, - в :root. */
 @font-face { font-family: "OSD Text"; font-weight: 400; src: local("LG Smart UI Regular"), local("LGSmartUI-Regular"), local("Museo Sans"); }

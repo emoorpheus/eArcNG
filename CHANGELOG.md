@@ -4,14 +4,39 @@ All notable changes to eArcNG.
 
 ## [Unreleased]
 
+## [1.1.3] - 2026-12-08
+
+Reliability fixes from a full code audit. Checked on one TV (LG OLED65M59LA, webOS 10.3.0, Sony HT-A8000 on eARC):
+updating 1.1.2 → 1.1.3 via `earcng.sh install` built and installed app 1.1.3, started bridge 1.1.3 within 0.5 s,
+kept `ui native` (QML patch active) and `args`, detected `/dev/cec0`, `soundOutput: external_arc` and all 9 remote
+inputs, no errors in the log.
+
+### Fixed
+- `InputWatcher`: 30 s rescan no longer closes and reopens working `/dev/input/event*` descriptors (avoids dropping
+  a key-up event mid-press); `KeyState` now expires a stuck `held` state after 15 s.
+- `EimPoller`: skips `luna-send` polling while sound output is not ARC (`output_ok` is false) and wakes immediately
+  when returning to ARC.
+- `NativeSink` and `Publisher`: non-zero `luna-send` exit codes now count as rejections even without a JSON
+  `"returnValue":false` body (preventing stale `tv_volume` updates on error).
+- `AudioSubscriber`: uses `select` with a 1 s timeout before `os.read` so the thread exits cleanly on `SIGTERM`.
+- `95-cec-volume-bridge`: disables filename globbing (`set -f`) around unquoted `$ARGS` expansion.
+- `native-osd.sh`: removes temporary `$TMP` on rollback when `surface-manager` fails to come back.
+- `remote-setup.sh`: `uninstall` stops any background `switch` process before removing the backend.
+- Settings screen (`app/overlay.js`): disables **Test** while an action (`installing`/`updating`/`switching`/etc.) is
+  running (stays enabled during initial `checking`).
+- Tests (`tests/test_ipk.py`): closed all file handles (`with open(...)`), removing 13 `ResourceWarning`s.
+
+### Changed
+- `tools/earcng.sh`: `check` falls back to `luna-send </dev/null` if `script` is absent; `report` supports clipboard
+  copy on Linux (`wl-copy`, `xclip`, `xsel`) and WSL (`clip.exe`); `try` prompt uses soundbar-agnostic wording.
+- `tools/make-release.py`: removed unused `import io`.
+- README, AGENTS, the Homebrew Channel page: what NG in the name stands for (Next-Gen).
+
 Checked on the same TV after the 1.1.2 release (key events over SSH): UPDATE 1.1.1 → 1.1.2 in Homebrew Channel
 from the `main` address, then Update on the settings screen: the bridge 1.1.2 started 0.7 s after 1.1.1 stopped,
 the native indicator patch stayed active, no errors; the volume keys then showed 21 / 20 in the system indicator.
 Before that the TV was switched on from off with the remote (power state Init → Active): the hook started 1.1.1
 about 34 s after boot, the patch was active.
-
-### Changed
-- README, AGENTS, the Homebrew Channel page: what NG in the name stands for (Next-Gen).
 
 ## [1.1.2] - 2026-11-04
 

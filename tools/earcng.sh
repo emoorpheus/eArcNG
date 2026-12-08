@@ -98,6 +98,9 @@ fi
 if command -v script >/dev/null 2>&1; then
 	script -q -c "luna-send -n 1 luna://com.webos.service.audio/master/getVolume '{}'" /dev/null 2>/dev/null \
 		| grep -o '"soundOutput": *"[^"]*"' | head -n 1
+elif command -v luna-send >/dev/null 2>&1; then
+	luna-send -n 1 luna://com.webos.service.audio/master/getVolume '{}' </dev/null 2>/dev/null \
+		| grep -o '"soundOutput": *"[^"]*"' | head -n 1
 fi
 TVEOF
 	# проба /dev/cec* (только чтение) и QML-патча (копии во временном каталоге) - кодом из stage
@@ -138,6 +141,14 @@ TVEOF
 	echo
 	echo "Saved: $file"
 	if command -v pbcopy >/dev/null 2>&1 && pbcopy < "$file"; then
+		echo "Copied to the clipboard."
+	elif command -v wl-copy >/dev/null 2>&1 && wl-copy < "$file"; then
+		echo "Copied to the clipboard."
+	elif command -v xclip >/dev/null 2>&1 && xclip -selection clipboard < "$file"; then
+		echo "Copied to the clipboard."
+	elif command -v xsel >/dev/null 2>&1 && xsel --clipboard --input < "$file"; then
+		echo "Copied to the clipboard."
+	elif command -v clip.exe >/dev/null 2>&1 && clip.exe < "$file"; then
 		echo "Copied to the clipboard."
 	fi
 	echo "Paste it into a new issue: https://github.com/emoorpheus/earcng/issues/new?template=report.yml"
@@ -201,7 +212,7 @@ try_dry_run() {
 	fi
 	upload
 	echo "== dry run on the TV for ${secs}s (Ctrl+C stops). Nothing is installed or sent to the CEC bus/overlay."
-	echo "   Press: 3 single taps, 5 fast taps, hold 2 s, mute twice, then change volume in the Sony app."
+	echo "   Press: 3 single taps, 5 fast taps, hold 2 s, mute twice, then change volume in your soundbar's app or remote."
 	tv_tty "python3 '$STAGE/backend/cec_volume_bridge.py' --dry-run --debug --log-file /dev/null --exit-after $secs $(quote_args "$@"); rc=\$?; rm -rf '$STAGE'; exit \$rc"
 }
 

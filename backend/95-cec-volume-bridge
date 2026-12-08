@@ -53,7 +53,9 @@ if [ "$(cat "$DIR/ui" 2>/dev/null || true)" = native ]; then
 		note "native OSD patch is being applied"
 	fi
 fi
-# shellcheck disable=SC2086  # UI и ARGS намеренно разбиваются на отдельные флаги
+# shellcheck disable=SC2086  # UI и ARGS намеренно разбиваются на отдельные флаги; set -f отключает раскрытие */?
+set -f
 $RUN "$PY" "$BRIDGE" --pidfile "$PIDFILE" --log-file "$LOG" $UI $ARGS </dev/null >/dev/null 2>"$ERR" &
+set +f
 note "started ($PY, args: ${UI:+$UI }${ARGS:-none})"
 exit 0

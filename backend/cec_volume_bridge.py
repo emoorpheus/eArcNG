@@ -38,7 +38,7 @@ import sys
 import threading
 import time
 
-VERSION = "1.1.2"
+VERSION = "1.1.3"
 DEFAULT_APP_ID = "com.github.emoorpheus.earcng"
 STATE_DIR = "/home/root/cec-volume"
 AUDIO_GET_VOLUME = "luna://com.webos.service.audio/master/getVolume"
@@ -51,6 +51,7 @@ POSITIONS = ("top-right", "top-left", "top-center", "center-right", "center-left
 VARIANTS = ("badge", "pill", "ring")
 # Тайминги (замер try.log на OLED65M59LA + HT-A8000): пульт -> CEC 05:44 ~0.1 с, 05:44 -> 7A ~0.16 с
 KEY_CEC_LAG = 0.1          # CEC-повтор ТВ запаздывает на столько за его внутренним событием громкости
+KEY_HOLD_MAX = 15.0        # с: предохранитель от "залипшего" held (если потерялось событие отпускания)
 MIN_VISIBLE = 0.4          # оверлей не гаснет раньше, чем через 0.4 с после обновления
 NATIVE_RECHECK = 5.0       # как часто перепроверять, смонтирован ли QML-патч
 FEEDBACK_WINDOW = 0.15     # кадр громкости ТВ в это окно после setVolume = подозрение на обратную связь
@@ -244,6 +245,8 @@ class Hub(object):
             if ok and not self.output_ok:
                 self.raw = self.mute = None          # после переключения на ARC - тихая базовая точка
             self.output, self.output_ok = name, ok
+            if ok and self.activity is not None:
+                self.activity.set()
 
     def native_on(self):
         return self.native is not None and self.native.active()
@@ -422,8 +425,9 @@ class Publisher(object):
                 r = subprocess.run([self.luna, "-n", "1", APP_LAUNCH, payload], stdin=subprocess.DEVNULL,
                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=self.timeout)
                 out = r.stdout.decode("utf-8", "replace")
-                if '"returnValue":false' in out.replace(" ", ""):
-                    self.rejected(out.strip()[:300], time.monotonic())
+                if r.returncode != 0 or '"returnValue":false' in out.replace(" ", ""):
+                    err = out.strip()[:300] or ("exit %d" % r.returncode)
+                    self.rejected(err, time.monotonic())
                 dbg("launch %s/%s %d in %d ms" % (p["reason"], p["seq"], p["volume"],
                                                   (time.monotonic() - t0) * 1000))
             except subprocess.TimeoutExpired:
@@ -567,8 +571,8 @@ class NativeSink(object):
                 r = subprocess.run([self.luna, "-n", "1", AUDIO_SET_VOLUME, payload], stdin=subprocess.DEVNULL,
                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=self.timeout)
                 out = r.stdout.decode("utf-8", "replace")
-                if '"returnValue":false' in out.replace(" ", ""):
-                    log("setVolume rejected: " + out.strip()[:300])
+                if r.returncode != 0 or '"returnValue":false' in out.replace(" ", ""):
+                    log("setVolume rejected: " + (out.strip()[:300] or ("exit %d" % r.returncode)))
                     with self.cv:
                         self.rejects += 1
                         if self.rejects >= REJECT_STREAK and self.disabled is None:
@@ -727,19 +731,26 @@ class LogFollower(object):
 
 # --- пульт (/dev/input), только чтение --------------------------------------
 class KeyState(object):
-    def __init__(self):
+    def __init__(self, clock=time.monotonic):
         self.lock = threading.Lock()
+        self.clock = clock
         self.held, self.down_at, self.up_at, self.devices = False, 0.0, 0.0, 0
+
+    def _expire(self, now):
+        if self.held and now - self.down_at > KEY_HOLD_MAX:
+            self.held, self.up_at = False, self.down_at + KEY_HOLD_MAX
 
     def set(self, down):
         with self.lock:
+            now = self.clock()
             if down:
-                self.held, self.down_at = True, time.monotonic()
+                self.held, self.down_at = True, now
             else:
-                self.held, self.up_at = False, time.monotonic()
+                self.held, self.up_at = False, now
 
     def snapshot(self):
         with self.lock:
+            self._expire(self.clock())
             return self.held, self.down_at, self.devices
 
     def idle_for(self, now):
@@ -747,6 +758,7 @@ class KeyState(object):
         with self.lock:
             if self.devices == 0:
                 return None
+            self._expire(now)
             return 0.0 if self.held else now - max(self.down_at, self.up_at)
 
 
@@ -765,26 +777,42 @@ def input_names():
     return names
 
 
-def open_volume_inputs():
-    """Все event-устройства с KEY_VOLUMEUP (без grab - кнопки по-прежнему доходят до ТВ)."""
-    names, fds = input_names(), {}
-    for path in sorted(glob.glob("/dev/input/event*")):
-        ev = os.path.basename(path)
-        try:
-            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
-        except OSError:
-            continue
-        try:
-            bits = bytearray(96)
-            fcntl.ioctl(fd, EVIOCGBIT_KEY, bits)
-            ok = bool(bits[KEY_VOLUMEUP // 8] & (1 << (KEY_VOLUMEUP % 8)))
-        except OSError:
-            ok = names.get(ev, "").startswith("LGE")          # эвристика trk501
-        if ok:
-            fds[fd] = "%s(%s)" % (ev, names.get(ev, "?"))
-        else:
+def open_volume_input(path, names):
+    """Открыть один /dev/input/event* если у него есть KEY_VOLUMEUP (без grab). Иначе None."""
+    ev = os.path.basename(path)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        bits = bytearray(96)
+        fcntl.ioctl(fd, EVIOCGBIT_KEY, bits)
+        ok = bool(bits[KEY_VOLUMEUP // 8] & (1 << (KEY_VOLUMEUP % 8)))
+    except OSError:
+        ok = names.get(ev, "").startswith("LGE")          # эвристика trk501
+    if ok:
+        return fd, "%s(%s)" % (ev, names.get(ev, "?"))
+    os.close(fd)
+    return None
+
+
+def sync_volume_inputs(fds, paths):
+    """Обновить открытые event-устройства без закрытия уже работающих (не теряем нажатия при rescan)."""
+    current = set(glob.glob("/dev/input/event*"))
+    for path in list(paths):
+        if path not in current:
+            fd = paths.pop(path)
+            fds.pop(fd, None)
             os.close(fd)
-    return fds
+    new_paths = sorted(current - set(paths))
+    if new_paths:
+        names = input_names()
+        for path in new_paths:
+            res = open_volume_input(path, names)
+            if res is not None:
+                fd, label = res
+                fds[fd] = (path, label)
+                paths[path] = fd
 
 
 class InputWatcher(object):
@@ -792,17 +820,15 @@ class InputWatcher(object):
         self.hub, self.keys, self.rescan = hub, keys, rescan
 
     def __call__(self, stop):
-        fds, shown, rescan_at = {}, None, 0.0
+        fds, paths, shown, rescan_at = {}, {}, None, 0.0
         try:
             while not stop.is_set():
                 now = time.monotonic()
                 if now >= rescan_at:                 # Magic Remote может переподключиться
-                    for fd in fds:
-                        os.close(fd)
-                    fds = open_volume_inputs()
+                    sync_volume_inputs(fds, paths)
                     with self.keys.lock:
                         self.keys.devices = len(fds)
-                    names = sorted(fds.values())
+                    names = sorted(label for _, label in fds.values())
                     if names != shown:
                         log("remote inputs: %s" % (", ".join(names) or "none (tap guard inactive)"))
                         shown = names
@@ -814,6 +840,10 @@ class InputWatcher(object):
                     try:
                         raw = os.read(fd, INPUT_EVENT.size * 32)
                     except OSError:
+                        info = fds.pop(fd, None)
+                        if info is not None:
+                            paths.pop(info[0], None)
+                        os.close(fd)
                         rescan_at = 0.0                  # устройство пропало
                         continue
                     self.events(raw)
@@ -1046,6 +1076,8 @@ class AudioSubscriber(object):
         buf = b""
         try:
             while not stop.is_set():
+                if not select.select([master], [], [], 1.0)[0]:
+                    continue
                 try:
                     data = os.read(master, 4096)
                 except OSError:
@@ -1126,6 +1158,8 @@ class EimPoller(object):
         return self.cfg.arc_source == "eim" or self.delivering
 
     def wanted(self, now):
+        if not self.hub.output_ok:
+            return False
         if self.cfg.arc_source == "eim":
             return True
         bus = self.bus

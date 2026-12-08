@@ -503,6 +503,10 @@ cmd_activate() {
 }
 
 cmd_uninstall() {
+	if pid=$(switch_pid); then
+		kill "$pid" 2>/dev/null || true
+		rm -f "$SWITCH_PID"
+	fi
 	stop_bridge
 	rm -f "$HOOK"
 	if [ "$(native_state)" = active ]; then

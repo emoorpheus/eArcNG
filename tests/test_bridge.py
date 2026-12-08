@@ -1224,6 +1224,52 @@ class Rejected(unittest.TestCase):
             '[4 repeats not logged]',
             'launch rejected: {"returnValue":false,"errorText":"other"} - is the eArcNG app (com.test.app) installed?'])
 
+    def test_nonzero_exit_counts_as_rejection(self):
+        with tempfile.TemporaryDirectory() as d:
+            fake = os.path.join(d, "luna-send")
+            with open(fake, "w") as f:
+                f.write("#!/bin/sh\necho 'service error'\nexit 1\n")
+            os.chmod(fake, 0o755)
+            sink = b.NativeSink(dry_run=False, timeout=2.0)
+            sink.luna = fake
+            sink.home = d
+            sink.tv_state(10, False)
+            for v in (11, 12, 13):
+                sink.push(v, True, "key")
+                deadline = time.monotonic() + 2.0
+                while sink.pending is not None and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                time.sleep(0.05)
+            self.assertEqual(sink.tv_volume, 10, "при exit != 0 tv_volume не обновляется")
+            self.assertIsNotNone(sink.disabled, "3 ошибки exit != 0 подряд отключают native")
+
+
+class AuditFixes(unittest.TestCase):
+    def test_key_state_expires_stuck_hold(self):
+        now = [100.0]
+        ks = b.KeyState(clock=lambda: now[0])
+        ks.devices = 1
+        ks.set(True)
+        self.assertEqual(ks.snapshot()[0], True)
+        self.assertEqual(ks.idle_for(105.0), 0.0)
+        now[0] = 100.0 + b.KEY_HOLD_MAX + 2.0
+        self.assertEqual(ks.snapshot()[0], False)
+        self.assertAlmostEqual(ks.idle_for(now[0]), 2.0)
+
+    def test_eim_skips_when_output_not_arc(self):
+        hub, out, clock = make_hub(arc_source="eim")
+        calls = []
+        e = b.EimPoller(hub, hub.cfg, None, query=lambda: (calls.append(1), '{"Volume":15}')[1], clock=clock)
+        hub.set_output("tv_speaker")
+        e.step()
+        self.assertEqual(calls, [], "не опрашивать EIM, когда звук не на ARC")
+        self.assertFalse(e.active)
+        hub.set_output("external_arc")
+        self.assertTrue(e.wake.is_set(), "возврат на ARC будит опрос EIM")
+        e.step()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(hub.raw, 15)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

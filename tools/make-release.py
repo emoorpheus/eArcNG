@@ -15,7 +15,6 @@
 # repo.json in the repository root is not written here: its manifestUrl is .../releases/latest/download/...
 import argparse
 import hashlib
-import io
 import json
 import os
 import re
