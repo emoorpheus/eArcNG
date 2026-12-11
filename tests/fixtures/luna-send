@@ -72,12 +72,28 @@ PY
 			echo '{"returnValue":false,"errorText":"Cannot find proper launchPoint"}'
 		fi ;;
 	*applicationManager/getForegroundAppInfo*)
-		echo '{"returnValue":true,"appId":"tld.my.customlauncher","windowId":"","processId":""}' ;;
+		fg=tld.my.customlauncher
+		if [ -n "${FAKE_FG_FILE:-}" ] && [ -r "$FAKE_FG_FILE" ]; then
+			fg=$(cat "$FAKE_FG_FILE")
+		fi
+		echo "{\"returnValue\":true,\"appId\":\"$fg\",\"windowId\":\"\",\"processId\":\"\"}" ;;
+	*tvpower/power/getPowerState*)
+		pwr=Active
+		if [ -n "${FAKE_POWER_FILE:-}" ] && [ -r "$FAKE_POWER_FILE" ]; then
+			pwr=$(cat "$FAKE_POWER_FILE")
+		fi
+		echo "{\"returnValue\":true,\"state\":\"$pwr\"}" ;;
 	*applicationManager/launch*)
-		if app_dir "$(field id)" >/dev/null; then
-			echo '{"returnValue":true}'
-		else
-			echo '{"returnValue":false,"errorText":"app not found"}'
-		fi ;;
+		id=$(field id)
+		case $id in
+			com.webos.app.*) echo '{"returnValue":true}' ;;
+			*)
+				if app_dir "$id" >/dev/null; then
+					echo '{"returnValue":true}'
+				else
+					echo '{"returnValue":false,"errorText":"app not found"}'
+				fi
+				;;
+		esac ;;
 	*) echo '{"returnValue":true}' ;;
 esac

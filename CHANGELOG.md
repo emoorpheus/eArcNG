@@ -4,6 +4,40 @@ All notable changes to eArcNG.
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-11
+
+Non-disruptive `ui native` boot deferral and automatic foreground app/HDMI restoration. Checked on one TV (LG
+OLED65M59LA, webOS 10.3.0, Sony HT-A8000 on eARC, Hearth launcher): updating 1.1.4 → 1.2.0 via `earcng.sh install`
+installed app 1.2.0 and bridge 1.2.0 cleanly, kept `ui native` (QML patch active) and `args`, detected `/dev/cec0`,
+`soundOutput: external_arc`, baseline volume 14 and all 9 remote inputs; live non-disruptive check of
+`native-osd.sh apply --defer` against real `luna-send` while `com.webos.app.hdmi3` was active deferred cleanly
+without restarting `surface-manager` and cancelled cleanly via `native-osd.sh cancel`. Not yet checked across a
+full physical TV reboot (covered by BusyBox integration tests).
+
+### Added
+- **Non-disruptive boot apply (`native-osd.sh apply --defer`, `95-cec-volume-bridge`)**: at cold boot in `ui native`
+  mode, the hook checks `applicationManager/getForegroundAppInfo` and `tvpower/power/getPowerState`. If a user app
+  or external HDMI input (e.g. a console on `com.webos.app.hdmi3`) is already active, `surface-manager` is **not**
+  restarted — the overlay fallback shows real volume without kicking the user back to the home screen, and the QML
+  patch waits until the TV stays on the home screen / launcher (`DEFER_HOME_WAIT`, default 10 s, ignoring quick
+  app switches) or enters standby (`state != Active`).
+- **Foreground app/HDMI restore (`native-osd.sh apply` / `revert`)**: when an explicit UI restart occurs while a
+  non-launcher app or HDMI input is active (and the TV is awake), `native-osd.sh` remembers the active `appId` and
+  re-launches it once `surface-manager` and the launcher settle (never calls `launch` during standby).
+- `native-osd.sh cancel` subcommand and `remote-setup.sh status` indicator (`QML patch inactive, waiting for home
+  screen or standby`); `remote-setup.sh disable`, `ui overlay`, and `uninstall` cancel any pending deferred apply,
+  while `enable` applies immediately (`EARCNG_APPLY_NOW=1`).
+- Optional `/home/root/cec-volume/launchers` file (one `appId` per line) to mark additional custom launchers as safe
+  for deferred apply alongside `com.webos.app.home`, `com.webos.app.screensaver`, `*[Ll]auncher*`, and
+  `/tmp/launcher-poweron.loaded`.
+- BusyBox integration tests in `tests/test_shell.sh` (and `FAKE_FG_FILE` / `FAKE_POWER_FILE` support in
+  `tests/fixtures/luna-send`) covering HDMI3 boot deferral, quick launcher→app switching, launcher idle apply,
+  Active Standby apply without waking via `launch`, explicit apply HDMI3 restore, and `disable` cancellation.
+
+### Changed
+- Documentation (`README.md`, `README.ru.md`): documented non-disruptive boot deferral and foreground app/HDMI
+  restoration for `ui native`, updated release badges to `v1.2.0`.
+
 ## [1.1.4] - 2026-12-11
 
 End-to-end systems audit fixes, boot/standby-wake resilience improvements, and TV autostart documentation. Checked on
@@ -242,7 +276,8 @@ the settings screen with the screen reopening, all settings screen buttons, `rep
   and an issue form for it.
 - Tests without a TV (Python, Node, BusyBox ash, ssh stub, Bash 3.2, shellcheck), run in CI.
 
-[Unreleased]: https://github.com/emoorpheus/earcng/compare/v1.1.4...HEAD
+[Unreleased]: https://github.com/emoorpheus/earcng/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/emoorpheus/earcng/releases/tag/v1.2.0
 [1.1.4]: https://github.com/emoorpheus/earcng/releases/tag/v1.1.4
 [1.1.3]: https://github.com/emoorpheus/earcng/releases/tag/v1.1.3
 [1.1.2]: https://github.com/emoorpheus/earcng/releases/tag/v1.1.2

@@ -39,7 +39,7 @@ import sys
 import threading
 import time
 
-VERSION = "1.1.4"
+VERSION = "1.2.0"
 DEFAULT_APP_ID = "com.github.emoorpheus.earcng"
 STATE_DIR = "/home/root/cec-volume"
 AUDIO_GET_VOLUME = "luna://com.webos.service.audio/master/getVolume"

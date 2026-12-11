@@ -23,8 +23,9 @@ LOG=$RUNDIR/cec-volume-bridge.log
 ERR=$RUNDIR/cec-volume-bridge.err
 TRK_DIR=${TRK_DIR:-/home/root/volume-osd}     # trk501/lg-soundbar-volume-osd
 VIEWS=${QML_VIEWS:-/usr/lib/qml/WebOSCompositor/views}
-SWITCH_PID=$RUNDIR/cec-volume-ui.pid           # фоновое переключение ui с экрана настроек
+SWITCH_PID=$RUNDIR/cec-volume-ui.pid           # background ui switch from settings screen
 SWITCH_LOG=$RUNDIR/cec-volume-ui.log
+DEFER_PID=$RUNDIR/cec-volume-native-defer.pid  # deferred boot native-osd.sh apply waiter
 IPK=$RUNDIR/earcng.ipk                         # пакет приложения, собирается при установке (backend/ipk.py)
 INSTALL_LOG=$RUNDIR/earcng-install.log         # ответы appInstallService
 INSTALL_WAIT=${INSTALL_WAIT:-120}              # с: установка приложения
@@ -235,7 +236,7 @@ backend_same() { # $1 - backend/ пакета приложения: устано
 
 start_bridge() {
 	rm -f "$DIR/disable"
-	sh "$HOOK"
+	EARCNG_APPLY_NOW=${1:-} sh "$HOOK"
 }
 
 ui_mode() {
@@ -261,6 +262,26 @@ switch_pid() {
 	return 1
 }
 
+defer_pid() {
+	dpid=$(cat "$DEFER_PID" 2>/dev/null || true)
+	case $dpid in '' | *[!0-9]*) return 1 ;; esac
+	if tr '\0' ' ' 2>/dev/null < "/proc/$dpid/cmdline" | grep -qF native-osd.sh; then
+		echo "$dpid"
+		return 0
+	fi
+	return 1
+}
+
+stop_defer() {
+	if [ -f "$DIR/native-osd.sh" ]; then
+		sh "$DIR/native-osd.sh" cancel 2>/dev/null || true
+	fi
+	if dpid=$(defer_pid); then
+		kill "$dpid" 2>/dev/null || true
+		rm -f "$DEFER_PID"
+	fi
+}
+
 cmd_status() {
 	if [ ! -f "$DIR/cec_volume_bridge.py" ] || [ ! -f "$HOOK" ]; then
 		state=missing
@@ -283,7 +304,14 @@ cmd_status() {
 	echo "python3: $py; cec: ${cec:-none}; args: ${args_val:-none}"
 	ui=$(ui_mode)
 	if [ "$ui" = native ]; then
-		echo "ui: native (QML patch $(native_state)$([ -e "$DIR/no-native" ] && echo ', disabled after a failed attempt'))"
+		ns=$(native_state)
+		extra=
+		if [ -e "$DIR/no-native" ]; then
+			extra=", disabled after a failed attempt"
+		elif [ "$ns" = inactive ] && defer_pid >/dev/null; then
+			extra=", waiting for home screen or standby"
+		fi
+		echo "ui: native (QML patch ${ns}${extra})"
 	elif [ -e "$DIR/no-native" ]; then
 		echo "ui: overlay (system indicator disabled after a failed attempt)"
 	else
@@ -395,6 +423,7 @@ cmd_ui() {
 			;;
 		overlay)
 			echo overlay > "$DIR/ui"
+			stop_defer
 			if [ "$(native_state)" = active ]; then
 				echo "reverting: the TV interface (surface-manager) restarts, open apps close"
 				sh "$DIR/native-osd.sh" revert
@@ -538,6 +567,7 @@ cmd_uninstall() {
 		kill "$pid" 2>/dev/null || true
 		rm -f "$SWITCH_PID"
 	fi
+	stop_defer
 	for pid in $(proc_find "*$DIR/native-osd.sh*"); do
 		kill "$pid" 2>/dev/null || true
 	done
@@ -572,13 +602,14 @@ case ${1:-status} in
 			die "backend not installed"
 		fi
 		stop_stock_watcher
-		start_bridge
+		start_bridge 1
 		wait_bridge
 		cmd_status
 		;;
 	disable)
 		mkdir -p "$DIR"
 		touch "$DIR/disable"
+		stop_defer
 		stop_bridge
 		if [ "$(native_state)" = active ]; then
 			# without the bridge the patched indicator would show a stale number; enable re-applies it

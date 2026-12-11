@@ -68,6 +68,9 @@ EOF_STUB
 cat > "$T/stub/systemctl" <<'EOF_STUB'
 #!/bin/sh
 echo "$*" >> "$FAKE_SYSTEMCTL_LOG"
+if [ "$1" = restart ] && [ "$2" = surface-manager ] && [ -n "${FAKE_FG_FILE:-}" ] && [ -w "$FAKE_FG_FILE" ]; then
+	echo "tld.my.customlauncher" > "$FAKE_FG_FILE"
+fi
 if [ "$1" = is-active ]; then [ ! -e "$FAKE_SM_FAIL" ]; fi
 EOF_STUB
 # luna-send: getVolume, appInstallService (IPK -> каталог приложений), applicationManager (getAppInfo, launch)
@@ -386,6 +389,73 @@ check "hook (boot): patch applied in the background" wait_for osd_state active
 check "  ... bridge started with --ui native" test "$(procs "cec_volume_bridge.py .*--ui native")" = 1
 $RS ui overlay >/dev/null
 check "reverted again" originals
+
+echo "== native OSD: non-disruptive boot deferral (PS5/HDMI/apps) and foreground restore"
+FG=$T/fg.txt
+PWR=$T/power.txt
+export FAKE_FG_FILE=$FG FAKE_POWER_FILE=$PWR DEFER_POLL=1 DEFER_HOME_WAIT=2 RESTORE_WAIT=3 RESTORE_DELAY=0 RESTORE_PAUSE=0
+echo "com.webos.app.hdmi3" > "$FG"
+echo "Active" > "$PWR"
+: > "$FAKE_SYSTEMCTL_LOG"
+: > "$FAKE_LUNA_LOG"
+echo native > "$CEC_DIR/ui"
+kill "$(cat "$RUNDIR/cec-volume-bridge.pid")"
+wait_for test ! -f "$RUNDIR/cec-volume-bridge.pid"
+sh "$HOOKDIR/95-cec-volume-bridge"
+check "boot while PS5 (hdmi3) active: bridge runs" wait_for nprocs "cec_volume_bridge.py .*--ui native" 1
+sleep 1.5
+check "  ... surface-manager NOT restarted while on HDMI3" test ! -s "$FAKE_SYSTEMCTL_LOG" -a "$($NO status)" = inactive
+check "  ... status reports waiting for home screen or standby" grep -q 'QML patch inactive, waiting for home screen or standby' <<<"$($RS status)"
+# Brief trip to launcher then into YouTube (< DEFER_HOME_WAIT) must NOT interrupt YouTube
+echo "com.hearthng.launcher" > "$FG"
+sleep 0.5
+echo "youtube.leanback.v4" > "$FG"
+sleep 1.5
+check "  ... quick launcher->YouTube switch not interrupted" test ! -s "$FAKE_SYSTEMCTL_LOG" -a "$($NO status)" = inactive
+# Staying on launcher for DEFER_HOME_WAIT applies cleanly
+echo "com.hearthng.launcher" > "$FG"
+check "  ... applies automatically once idle on launcher" wait_long osd_state active
+check "  ... surface-manager restarted once" test "$(grep -cx 'restart surface-manager' "$FAKE_SYSTEMCTL_LOG")" = 1
+check "  ... launcher not re-launched unnecessarily" not grep -q 'applicationManager/launch' "$FAKE_LUNA_LOG"
+$RS ui overlay >/dev/null
+# Standby while on PS5 applies immediately and never wakes screen via launch
+echo "com.webos.app.hdmi3" > "$FG"
+echo "Active" > "$PWR"
+: > "$FAKE_SYSTEMCTL_LOG"
+: > "$FAKE_LUNA_LOG"
+echo native > "$CEC_DIR/ui"
+kill "$(cat "$RUNDIR/cec-volume-bridge.pid")"
+wait_for test ! -f "$RUNDIR/cec-volume-bridge.pid"
+sh "$HOOKDIR/95-cec-volume-bridge"
+sleep 1.2
+check "standby test: still deferred while Active on HDMI3" test "$($NO status)" = inactive
+echo "Active Standby" > "$PWR"
+check "  ... applies automatically in Active Standby" wait_long osd_state active
+check "  ... never calls applicationManager/launch in standby" not grep -q 'applicationManager/launch' "$FAKE_LUNA_LOG"
+$RS ui overlay >/dev/null
+# Explicit ui native while on PS5 restores com.webos.app.hdmi3 after surface-manager restart
+echo "com.webos.app.hdmi3" > "$FG"
+echo "Active" > "$PWR"
+: > "$FAKE_LUNA_LOG"
+$RS ui native >/dev/null
+check "explicit ui native while on HDMI3: patch active" test "$($NO status)" = active
+check "  ... foreground HDMI3 restored via applicationManager/launch" \
+	grep -qF 'luna://com.webos.applicationManager/launch {"id":"com.webos.app.hdmi3"}' "$FAKE_LUNA_LOG"
+# Deferred waiter is cancelled cleanly by disable
+$RS ui overlay >/dev/null
+echo "com.webos.app.hdmi3" > "$FG"
+echo "Active" > "$PWR"
+echo native > "$CEC_DIR/ui"
+kill "$(cat "$RUNDIR/cec-volume-bridge.pid")"
+wait_for test ! -f "$RUNDIR/cec-volume-bridge.pid"
+sh "$HOOKDIR/95-cec-volume-bridge"
+wait_for test -f "$RUNDIR/cec-volume-native-defer.pid"
+$RS disable >/dev/null
+check "disable cancels pending deferred apply" wait_for test ! -f "$RUNDIR/cec-volume-native-defer.pid"
+echo "tld.my.customlauncher" > "$FG"
+$RS ui overlay >/dev/null
+$RS enable >/dev/null
+unset FAKE_FG_FILE FAKE_POWER_FILE DEFER_POLL DEFER_HOME_WAIT RESTORE_WAIT RESTORE_DELAY RESTORE_PAUSE
 printf '        text: LS.audioService.volume\n' >> "$VIEWS/volume/StarfishVolume.qml"
 cp "$VIEWS/volume/StarfishVolume.qml" "$T/changed.qml"
 if out=$($RS ui native 2>&1); then rc=0; else rc=$?; fi

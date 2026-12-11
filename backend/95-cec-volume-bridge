@@ -47,10 +47,13 @@ if command -v setsid >/dev/null 2>&1; then RUN="setsid"; else RUN="nohup"; fi
 UI=
 if [ "$(cat "$DIR/ui" 2>/dev/null || true)" = native ]; then
 	UI="--ui native"
-	# патч ставится в фоне (перезапуск surface-manager ~15 с); до этого мост показывает оверлей
+	# apply QML patch in the background; on boot (--defer), wait until home/standby if an app/HDMI is active
 	if [ -f "$DIR/native-osd.sh" ] && [ ! -e "$DIR/no-native" ] && [ "$(sh "$DIR/native-osd.sh" status)" = inactive ]; then
-		$RUN sh "$DIR/native-osd.sh" apply </dev/null >/dev/null 2>&1 &
-		note "native OSD patch is being applied"
+		APPLY_FLAG=--defer
+		if [ -n "${EARCNG_APPLY_NOW:-}" ]; then APPLY_FLAG=; fi
+		# shellcheck disable=SC2086  # APPLY_FLAG is empty or --defer
+		$RUN sh "$DIR/native-osd.sh" apply $APPLY_FLAG </dev/null >/dev/null 2>&1 &
+		note "native OSD patch is being applied${APPLY_FLAG:+ (deferred if an app/HDMI is active)}"
 	fi
 fi
 set -f

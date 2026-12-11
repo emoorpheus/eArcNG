@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/emoorpheus/eArcNG/releases/latest"><img src="https://img.shields.io/badge/%D1%80%D0%B5%D0%BB%D0%B8%D0%B7-v1.1.4-0EA5E9.svg?style=flat-square" alt="Последний релиз" /></a>
+  <a href="https://github.com/emoorpheus/eArcNG/releases/latest"><img src="https://img.shields.io/badge/%D1%80%D0%B5%D0%BB%D0%B8%D0%B7-v1.2.0-0EA5E9.svg?style=flat-square" alt="Последний релиз" /></a>
   <img src="https://img.shields.io/badge/webOS-%E2%89%A410.x%20QML%20%7C%20Overlay-brightgreen.svg?style=flat-square" alt="Поддерживаемые webOS" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/%D0%BB%D0%B8%D1%86%D0%B5%D0%BD%D0%B7%D0%B8%D1%8F-MIT-blue.svg?style=flat-square" alt="Лицензия" /></a>
   <img src="https://img.shields.io/badge/%D1%8F%D0%B7%D1%8B%D0%BA-%D0%A0%D1%83%D1%81%D1%81%D0%BA%D0%B8%D0%B9%20%7C%20English-orange.svg?style=flat-square" alt="Языки" />
@@ -153,8 +153,12 @@ Sony HT-A8000 (eARC, логический адрес 5, громкость 0…1
   то же после 3 отказов `setVolume` подряд;
 * trk501 активен или QML-файлы уже смонтированы кем-то ещё — не трогать.
 
-При загрузке хук `95-cec-volume-bridge` ставит патч в фоне (как trk501: интерфейс один раз перезапускается
-через несколько секунд после старта ТВ), до этого показывает оверлей.
+При загрузке хук `95-cec-volume-bridge` запускает `native-osd.sh apply --defer` в фоне. Если ТВ на рабочем столе
+или лаунчере, патч ставится сразу; если уже открыто приложение или HDMI-вход (например, PS5 на `hdmi3`),
+`surface-manager` **не** перезапускается, чтобы не выбрасывать экран на рабочий стол — пока работает оверлей, а
+QML-патч применяется автоматически при выходе на рабочий стол/лаунчер (пауза 10 с) или в standby. При явном
+`apply`/`revert` поверх активного приложения или HDMI `native-osd.sh` автоматически возвращает его через
+`applicationManager/launch` (но никогда не будит ТВ в standby).
 
 ---
 
@@ -195,7 +199,7 @@ Sony HT-A8000 (eARC, логический адрес 5, громкость 0…1
 | Сценарий включения | Механизм автозапуска | Наблюдаемое время и поведение |
 |--------------------|----------------------|-------------------------------|
 | **Выход из standby** (Quick Start+ ВКЛ / Active Standby → Active) | Демон и bind-mount QML остаются в памяти в Active Standby | **Мгновенно (0 с)**, без перезапуска интерфейса. Проверено на LG OLED65M59LA (webOS 10.3.0) с пульта и Wake-on-LAN |
-| **Холодная загрузка** (полное включение, перезагрузка, розетка, Quick Start+ ВЫКЛ) | Хук Homebrew Channel `/var/lib/webosbrew/init.d/95-cec-volume-bridge` | Запускается через **34–39 с после старта** (проверено на OLED65M59LA, Homebrew Channel 0.7.3). В `ui native` хук ставит QML-патч в фоне (один перезапуск `surface-manager`, ~5–15 с); до этого работает оверлей |
+| **Холодная загрузка** (полное включение, перезагрузка, розетка, Quick Start+ ВЫКЛ) | Хук Homebrew Channel `/var/lib/webosbrew/init.d/95-cec-volume-bridge` | Запускается через **34–39 с после старта** (проверено на OLED65M59LA, Homebrew Channel 0.7.3). В `ui native` хук запускает `native-osd.sh apply --defer`: если уже открыто приложение или HDMI (например PS5), `surface-manager` **не** перезапускается (работает оверлей без вылета на рабочий стол), а патч ждёт возврата на рабочий стол/лаунчер (10 с) или standby |
 | **ТВ без root** | Не поддерживается | У обычных сторонних приложений webOS нет публичного API автозапуска и доступа к `/dev/cec*`, `/dev/input/event*`, `/var/log/cecmessages` и QML |
 
 ### Требования и ограничения

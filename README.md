@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/emoorpheus/eArcNG/releases/latest"><img src="https://img.shields.io/badge/release-v1.1.4-0EA5E9.svg?style=flat-square" alt="Latest Release" /></a>
+  <a href="https://github.com/emoorpheus/eArcNG/releases/latest"><img src="https://img.shields.io/badge/release-v1.2.0-0EA5E9.svg?style=flat-square" alt="Latest Release" /></a>
   <img src="https://img.shields.io/badge/webOS-%E2%89%A410.x%20QML%20%7C%20Overlay-brightgreen.svg?style=flat-square" alt="Supported webOS" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square" alt="License" /></a>
   <img src="https://img.shields.io/badge/lang-English%20%7C%20%D0%A0%D1%83%D1%81%D1%81%D0%BA%D0%B8%D0%B9-orange.svg?style=flat-square" alt="Languages" />
@@ -154,8 +154,12 @@ Safeguards:
   the same after 3 `setVolume` rejections in a row;
 * trk501 is active or the QML files are already mounted by someone else: hands off.
 
-At boot the `95-cec-volume-bridge` hook applies the patch in the background (like trk501: the UI restarts once,
-a few seconds after the TV starts); until then the overlay is shown.
+At boot the `95-cec-volume-bridge` hook runs `native-osd.sh apply --defer` in the background. If the TV is on the
+home screen or launcher, the patch is applied right away; if a user app or HDMI input (e.g. a console on `hdmi3`) is
+already active, `surface-manager` is **not** restarted so your app/HDMI input is never kicked back to the desktop —
+the overlay shows real volume meanwhile, and the QML patch is applied automatically once you return to the home
+screen / launcher (idle for 10 s) or enter standby. If a foreground app/HDMI input was active during an explicit
+`apply`/`revert`, `native-osd.sh` restores it via `applicationManager/launch` afterwards (never while in standby).
 
 ---
 
@@ -197,7 +201,7 @@ cold boot:
 | Power transition | Autostart mechanism | Observed timing & behavior |
 |------------------|---------------------|----------------------------|
 | **Warm wake** (Quick Start+ ON / Active Standby → Active) | Daemon and QML bind-mounts stay resident in memory during Active Standby | **Immediate (0 s delay)**, no UI restart. Verified on LG OLED65M59LA (webOS 10.3.0) with remote standby and Wake-on-LAN |
-| **Cold boot** (full power-on, reboot, unplug, or Quick Start+ OFF) | Homebrew Channel `init.d` hook `/var/lib/webosbrew/init.d/95-cec-volume-bridge` | Starts **34–39 s after boot** (verified on OLED65M59LA, Homebrew Channel 0.7.3). In `ui native`, the hook re-applies the QML patch in the background (one `surface-manager` restart, ~5–15 s); `ui overlay` serves as fallback until active |
+| **Cold boot** (full power-on, reboot, unplug, or Quick Start+ OFF) | Homebrew Channel `init.d` hook `/var/lib/webosbrew/init.d/95-cec-volume-bridge` | Starts **34–39 s after boot** (verified on OLED65M59LA, Homebrew Channel 0.7.3). In `ui native`, the hook runs `native-osd.sh apply --defer`: if an app or HDMI input (e.g. PS5) is already active, `surface-manager` is **not** restarted (overlay runs seamlessly meanwhile) and the patch waits until you return to the home screen / launcher (10 s idle) or enter standby |
 | **Non-rooted webOS TV** | Not supported | Standard third-party webOS apps have no public boot-autostart API and cannot access `/dev/cec*`, `/dev/input/event*`, `/var/log/cecmessages`, or system QML |
 
 ### Requirements & Tradeoffs

@@ -1312,14 +1312,23 @@ class AuditFixes(unittest.TestCase):
                 del os.environ["CEC_DIR"]
             sink.luna = fake
             sink.tv_state(20, False)
-            # Trigger 1st and 2nd rejections cleanly, then queue a 4th value while the 3rd is in flight
-            for v in (21, 22):
+            # Trigger 1st and 2nd rejections deterministically, then queue 24 while 23 is definitely in flight
+            for idx, v in enumerate((21, 22), 1):
                 sink.push(v, True, "key")
-                time.sleep(0.25)
+                deadline = time.monotonic() + 3.0
+                while sink.rejects < idx and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertEqual(sink.rejects, idx)
             sink.push(23, True, "key")
-            time.sleep(0.05)                                 # 23 is now in flight
+            deadline = time.monotonic() + 3.0
+            while sink.sets < 3 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(sink.sets, 3)
             sink.push(24, True, "key")                       # queued in pending while 3rd call is in flight
-            time.sleep(0.35)
+            deadline = time.monotonic() + 3.0
+            while sink.disabled is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            time.sleep(0.25)
             with open(rec) as f:
                 calls = f.read().splitlines()
         self.assertIsNotNone(sink.disabled)
