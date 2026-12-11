@@ -77,9 +77,16 @@ def sha256(path):
 
 def write(path, text):
     tmp = path + ".tmp"
-    with open(tmp, "wb") as f:
-        f.write(text.encode("utf-8"))
-    os.rename(tmp, path)
+    try:
+        with open(tmp, "wb") as f:
+            f.write(text.encode("utf-8"))
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def make(args):

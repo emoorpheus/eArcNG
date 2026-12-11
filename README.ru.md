@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/emoorpheus/eArcNG/releases/latest"><img src="https://img.shields.io/badge/%D1%80%D0%B5%D0%BB%D0%B8%D0%B7-v1.1.2-0EA5E9.svg?style=flat-square" alt="Последний релиз" /></a>
+  <a href="https://github.com/emoorpheus/eArcNG/releases/latest"><img src="https://img.shields.io/badge/%D1%80%D0%B5%D0%BB%D0%B8%D0%B7-v1.1.4-0EA5E9.svg?style=flat-square" alt="Последний релиз" /></a>
   <img src="https://img.shields.io/badge/webOS-%E2%89%A410.x%20QML%20%7C%20Overlay-brightgreen.svg?style=flat-square" alt="Поддерживаемые webOS" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/%D0%BB%D0%B8%D1%86%D0%B5%D0%BD%D0%B7%D0%B8%D1%8F-MIT-blue.svg?style=flat-square" alt="Лицензия" /></a>
   <img src="https://img.shields.io/badge/%D1%8F%D0%B7%D1%8B%D0%BA-%D0%A0%D1%83%D1%81%D1%81%D0%BA%D0%B8%D0%B9%20%7C%20English-orange.svg?style=flat-square" alt="Языки" />
@@ -188,6 +188,32 @@ Sony HT-A8000 (eARC, логический адрес 5, громкость 0…1
 
 ---
 
+## 🔌 Включение ТВ и автозапуск
+
+Фоновый демон eArcNG запускается автоматически на ТВ LG webOS с root; поведение зависит от типа включения:
+
+| Сценарий включения | Механизм автозапуска | Наблюдаемое время и поведение |
+|--------------------|----------------------|-------------------------------|
+| **Выход из standby** (Quick Start+ ВКЛ / Active Standby → Active) | Демон и bind-mount QML остаются в памяти в Active Standby | **Мгновенно (0 с)**, без перезапуска интерфейса. Проверено на LG OLED65M59LA (webOS 10.3.0) с пульта и Wake-on-LAN |
+| **Холодная загрузка** (полное включение, перезагрузка, розетка, Quick Start+ ВЫКЛ) | Хук Homebrew Channel `/var/lib/webosbrew/init.d/95-cec-volume-bridge` | Запускается через **34–39 с после старта** (проверено на OLED65M59LA, Homebrew Channel 0.7.3). В `ui native` хук ставит QML-патч в фоне (один перезапуск `surface-manager`, ~5–15 с); до этого работает оверлей |
+| **ТВ без root** | Не поддерживается | У обычных сторонних приложений webOS нет публичного API автозапуска и доступа к `/dev/cec*`, `/dev/input/event*`, `/var/log/cecmessages` и QML |
+
+### Требования и ограничения
+
+* **Root и Homebrew Channel**: `/var/lib/webosbrew/init.d/` — штатный способ автозапуска на rooted webOS. eArcNG
+  не изменяет файлы прошивки (`squashfs`), поэтому более ранний старт до загрузки UI намеренно не используется.
+* **Рекомендуемые настройки ТВ**: включите **SIMPLINK (HDMI-CEC)** и **Quick Start+** (Общие → Система →
+  Дополнительные настройки), чтобы при обычном включении мост работал сразу и без перезапуска `surface-manager`.
+* **Жизненный цикл веб-приложения**: само приложение `com.github.emoorpheus.earcng` при загрузке не открывается
+  (запуск без параметров громкости открывает экран настроек); в `ui overlay` демон запускает его по требованию
+  через `luna://com.webos.applicationManager/launch`.
+* **Устойчивость при выходе из сна**: при возврате `soundOutput` на ARC мост запрашивает свежую базовую точку
+  `05:71` `<Give Audio Status>`, а `InputWatcher` при отсутствии открытых устройств пульта пересканирует
+  `/dev/input/event*` каждые 5 с вместо 30 с. Глубокий сон Suspend-to-RAM (STR) на реальном ТВ не проверялся.
+* **Отключение автозапуска**: `touch /home/root/cec-volume/disable` (или **Отключить** на экране настроек).
+
+---
+
 ## 📂 Состав
 
 ```
@@ -352,10 +378,11 @@ mute, bits 0-6 = громкость (`RX507A16` = 22, `RX507A96` = 22 с mute, `
 ./tools/earcng.sh root@TV args --clear               # по умолчанию
 ```
 
-Флаги проверяются до записи (`--print-config`). Опечатка или сокращение, например `--off`, отклоняются, и `args`
-остаётся прежним. Если `args` испорчен вручную, `status` покажет `stopped` и текст ошибки из
-`/tmp/cec-volume-bridge.err`. Без перезапуска действуют `echo -1 > /home/root/cec-volume/offset` и
-`touch /home/root/cec-volume/no-tap` (отключает `05:45`).
+Флаги проверяются до записи (`--print-config`). Опечатки, сокращения (например `--off`), флаги, ломающие демон
+(`--ui`, `--pidfile`, `--log-file`, `--help`, `--version`, `--probe`, `--print-config`, `--replay`, `--exit-after`),
+и аргументы с пробелами/переносами отклоняются, а `args` остаётся прежним. Если `args` испорчен вручную, `status`
+покажет `stopped` и текст ошибки из `/tmp/cec-volume-bridge.err`. Без перезапуска действуют
+`echo -1 > /home/root/cec-volume/offset` и `touch /home/root/cec-volume/no-tap` (отключает `05:45`).
 
 | флаг | назначение |
 |------|------------|

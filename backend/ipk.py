@@ -116,7 +116,10 @@ def build(app_dir, out_path, backend_dir=None):
     entries += [(apps + rel, data) for rel, data in payload]
     entries += [("./usr/palm/packages/", None), (pkgs, None), (pkgs + "packageinfo.json", pkg_json)]
     size_kb = (sum(len(d) for _, d in payload) + len(pkg_json) + 1023) // 1024
-    control = "".join("%s: %s\n" % kv for kv in (
+    def _ctrl(val):
+        return " ".join(str(val).splitlines())
+
+    control = "".join("%s: %s\n" % (k, _ctrl(v)) for k, v in (
         ("Package", app_id),
         ("Version", version),
         ("Section", "misc"),
@@ -131,10 +134,17 @@ def build(app_dir, out_path, backend_dir=None):
         + _ar_member("control.tar.gz", _tar_gz([("./", None), ("./control", control)])) \
         + _ar_member("data.tar.gz", _tar_gz(entries))
     tmp = out_path + ".tmp"
-    with open(tmp, "wb") as f:
-        f.write(ipk)
-    os.chmod(tmp, 0o644)
-    os.rename(tmp, out_path)
+    try:
+        with open(tmp, "wb") as f:
+            f.write(ipk)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, out_path)
+    except Exception:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
     return app_id, version
 
 

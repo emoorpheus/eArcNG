@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/emoorpheus/eArcNG/releases/latest"><img src="https://img.shields.io/badge/release-v1.1.2-0EA5E9.svg?style=flat-square" alt="Latest Release" /></a>
+  <a href="https://github.com/emoorpheus/eArcNG/releases/latest"><img src="https://img.shields.io/badge/release-v1.1.4-0EA5E9.svg?style=flat-square" alt="Latest Release" /></a>
   <img src="https://img.shields.io/badge/webOS-%E2%89%A410.x%20QML%20%7C%20Overlay-brightgreen.svg?style=flat-square" alt="Supported webOS" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square" alt="License" /></a>
   <img src="https://img.shields.io/badge/lang-English%20%7C%20%D0%A0%D1%83%D1%81%D1%81%D0%BA%D0%B8%D0%B9-orange.svg?style=flat-square" alt="Languages" />
@@ -189,6 +189,36 @@ interfere. 0.6 s after a series of presses the bridge sends `05:71` <Give Audio 
 
 ---
 
+## 🔌 TV Power-On & Autostart
+
+eArcNG runs its background daemon automatically on rooted LG webOS TVs; behavior differs between warm wake and
+cold boot:
+
+| Power transition | Autostart mechanism | Observed timing & behavior |
+|------------------|---------------------|----------------------------|
+| **Warm wake** (Quick Start+ ON / Active Standby → Active) | Daemon and QML bind-mounts stay resident in memory during Active Standby | **Immediate (0 s delay)**, no UI restart. Verified on LG OLED65M59LA (webOS 10.3.0) with remote standby and Wake-on-LAN |
+| **Cold boot** (full power-on, reboot, unplug, or Quick Start+ OFF) | Homebrew Channel `init.d` hook `/var/lib/webosbrew/init.d/95-cec-volume-bridge` | Starts **34–39 s after boot** (verified on OLED65M59LA, Homebrew Channel 0.7.3). In `ui native`, the hook re-applies the QML patch in the background (one `surface-manager` restart, ~5–15 s); `ui overlay` serves as fallback until active |
+| **Non-rooted webOS TV** | Not supported | Standard third-party webOS apps have no public boot-autostart API and cannot access `/dev/cec*`, `/dev/input/event*`, `/var/log/cecmessages`, or system QML |
+
+### Requirements & Tradeoffs
+
+* **Root & Homebrew Channel**: `/var/lib/webosbrew/init.d/` is the sanctioned persistent boot hook on rooted webOS
+  TVs. eArcNG never modifies read-only firmware files (`squashfs`), so earlier pre-UI startup is intentionally not
+  attempted.
+* **Recommended TV settings**: enable **SIMPLINK (HDMI-CEC)** and **Quick Start+** (General → System → Additional
+  Settings) so everyday power-on uses warm wake with zero startup delay and no `surface-manager` restart.
+* **Web app lifecycle**: the `com.github.emoorpheus.earcng` web app is not launched at boot (opening it without
+  volume parameters shows the settings screen). In `ui overlay` mode, the daemon launches it on demand via
+  `luna://com.webos.applicationManager/launch`.
+* **Resume & reconnect resilience**: when `soundOutput` returns to ARC (e.g. after wake or switching inputs), the
+  bridge schedules a fresh `05:71` `<Give Audio Status>` query for a new baseline; when no remote input devices are
+  open yet (cold boot / Bluetooth reconnect), `InputWatcher` rescans `/dev/input/event*` every 5 s instead of 30 s.
+  Deep Suspend-to-RAM (STR) firmware variants have not been tested on a TV yet.
+* **Kill switch**: `touch /home/root/cec-volume/disable` (or **Disable** on the settings screen) prevents the boot
+  hook from starting the bridge.
+
+---
+
 ## 📂 Contents
 
 ```
@@ -354,10 +384,11 @@ the [settings screen](#settings-screen).
 ./tools/earcng.sh root@TV args --clear               # defaults
 ```
 
-Flags are validated before writing (`--print-config`). A typo or an abbreviation such as `--off` is rejected and
-`args` stays as it was. If `args` was broken by hand, `status` shows `stopped` and the error text from
-`/tmp/cec-volume-bridge.err`. Without a restart, `echo -1 > /home/root/cec-volume/offset` and
-`touch /home/root/cec-volume/no-tap` (disables `05:45`) take effect.
+Flags are validated before writing (`--print-config`). Typos, abbreviations such as `--off`, daemon-breaking flags
+(`--ui`, `--pidfile`, `--log-file`, `--help`, `--version`, `--probe`, `--print-config`, `--replay`, `--exit-after`),
+and arguments containing spaces/newlines are rejected while `args` stays unchanged. If `args` was broken by hand,
+`status` shows `stopped` and the error text from `/tmp/cec-volume-bridge.err`. Without a restart,
+`echo -1 > /home/root/cec-volume/offset` and `touch /home/root/cec-volume/no-tap` (disables `05:45`) take effect.
 
 | flag | purpose |
 |------|---------|

@@ -142,8 +142,12 @@
     $('ui-overlay').textContent = t('modeOverlay');
     renderSetup();
   }
-  function querySettingsLocale() {                              // точный язык UI из настроек ТВ, если доступен
+  function querySettingsLocale() {                              // refine UI language from TV settings if allowed
     if (!window.PalmServiceBridge) return;
+    if (localeBridge) {
+      try { if (localeBridge.cancel) localeBridge.cancel(); } catch (e) { /* ignore */ }
+      localeBridge = null;
+    }
     try {
       var bridge = new PalmServiceBridge();
       localeBridge = bridge;                                    // ссылка, чтобы ответ не потерялся
@@ -177,7 +181,11 @@
     return p;
   }
   function hasVolume(p) { return p.volume !== undefined || p.mute !== undefined; }
-  function num(v, lo, hi, dflt) { var n = Number(v); return v !== undefined && v !== null && n >= lo && n <= hi ? n : dflt; }
+  function num(v, lo, hi, dflt) {
+    if (v === undefined || v === null || v === '' || typeof v === 'boolean') return dflt;
+    var n = Number(v);
+    return n >= lo && n <= hi ? n : dflt;
+  }
 
   /* --- окно: без фокуса и без зоны ввода, пульт остаётся у приложения под оверлеем --- */
   function configureInput(passive) {
@@ -198,8 +206,8 @@
 
   /* --- данные --- */
   function accept(p) {
-    if (!CFG.sources[p.src]) return false;                     // только реальные значения
-    if (!isFinite(Number(p.volume))) return false;
+    if (!CFG.sources[p.src]) return false;                     // real soundbar values only
+    if (p.volume === undefined || p.volume === null || p.volume === '' || typeof p.volume === 'boolean' || !isFinite(Number(p.volume))) return false;
     if (p.sid !== undefined && p.seq !== undefined) {
       var seq = Number(p.seq);
       if (p.sid === last.sid && seq <= last.seq) return false;  // устаревший/повторный relaunch
@@ -331,7 +339,8 @@
     bridge.onservicecallback = function (raw) {
       var r;
       try { r = JSON.parse(raw); } catch (e) { finish(new Error(t('badReply'))); return; }
-      if (r.returnValue === false || r.error) finish(new Error(r.stderrString || r.errorText || t('execFailed')));
+      var stderr = typeof r.stderrString === 'string' ? r.stderrString.trim() : '';
+      if (r.returnValue === false || r.error) finish(new Error(stderr || r.errorText || t('execFailed')));
       else finish(null, r.stdoutString);
     };
     try { bridge.call('luna://org.webosbrew.hbchannel.service/exec', JSON.stringify({ command: command })); }
@@ -421,15 +430,17 @@
     if (action !== 'status') switched = '';                     // новое действие - итог прежнего не показывать
     setState({ key: busyKey, kind: 'busy', hint: busyHint || '', raw: '' });
     rootExec(setupCommand(action), function (err, out) {
-      if (id !== runId) return;                                 // ответ устаревшей команды (после демо и т.п.)
+      if (id !== runId || mode !== 'setup') return;             // ignore stale reply (e.g. after demo started)
       if (err) {
         var msg = String(err.message || err);
-        setState({ key: 'error', kind: 'error', on: false, ui: '', hint: errorHint(msg), raw: msg, install: false, update: false });
+        setState({ key: 'error', kind: 'error', on: false, ui: '', modes: false, hint: errorHint(msg), raw: msg,
+          install: false, update: false });
         return;
       }
       var lines = String(out).replace(/\r/g, '').split('\n'), state = (lines[0] || '').replace(/\s+/g, '');
       if (!STATES.hasOwnProperty(state)) {
-        setState({ key: 'unknown', kind: 'error', on: false, ui: '', hint: '', raw: state, install: false, update: false });
+        setState({ key: 'unknown', kind: 'error', on: false, ui: '', modes: false, hint: '', raw: state,
+          install: false, update: false });
         return;
       }
       if (state === 'switching') {                              // фоновое переключение индикатора: ждать
@@ -465,26 +476,27 @@
     switched = p && (p.switched === 'native' || p.switched === 'overlay') ? p.switched : '';
     visible = false;
     appearing = false;
+    frames = null;
     setWindowType('card');
     setMode('setup');
     osd.classList.remove('show');
     applyLang(systemLocale());
     querySettingsLocale();
     runSetup('status', 'checking');
-    window.setTimeout(function () { var b = $('toggle'); if (b) b.focus(); }, 30);
+    later('setupFocus', function () { var b = $('toggle'); if (mode === 'setup' && b) b.focus(); }, 30);
     if (window.PalmSystem && PalmSystem.activate) PalmSystem.activate();
   }
   var DEMO = [18, 19, 20, 21, 22, 23, 24, 25, 'limit', 'mute', 25];
   function demo(i) {
-    if (i >= DEMO.length) return;                               // последний hide вернёт экран настройки
+    if (i >= DEMO.length) return;                               // last hide returns to the settings screen
     var d = DEMO[i];
     show({ src: 'preview', volume: typeof d === 'number' ? d : 25, mute: d === 'mute', reason: d === 'limit' ? 'limit' : 'report' }, true);
     later('demo', function () { demo(i + 1); }, i < 7 ? 260 : 900);
   }
 
   $('toggle').onclick = function () {
-    if (st.kind === 'busy') return;                             // не запускать вторую команду параллельно
-    if (st.install) runSetup('activate', 'installing');         // бэкенд из пакета приложения (Homebrew Channel)
+    if (st.kind === 'busy') return;                             // do not start a second command concurrently
+    if (st.install) runSetup('activate', 'installing');         // backend bundled in the app package (Homebrew Channel)
     else if (st.on) runSetup('disable', 'disabling');
     else runSetup('enable', 'enabling');
   };
@@ -494,6 +506,8 @@
   };
   $('test').onclick = function () {
     if (st.kind === 'busy' && st.key !== 'checking') return;
+    ++runId;                                                    // cancel any in-flight status check during the demo
+    cancel('setupFocus');
     demo(0);
   };
   $('ui-native').onclick = function () { pickMode('native'); };

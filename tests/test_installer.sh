@@ -33,6 +33,10 @@ cat > "$T/bin/ssh" <<STUB
 while [ \$# -gt 0 ]; do
 	case \$1 in -o|-i) shift 2 ;; -t) echo tty >> "$T/ssh-tty"; shift ;; *) break ;; esac
 done
+if [ -n "\${FAKE_SSH_WARN:-}" ] && [ ! -e "$T/ssh-warned" ]; then
+	: > "$T/ssh-warned"
+	echo "Warning: Permanently added '\${1#*@}' (ED25519) to the list of known hosts." >&2
+fi
 echo "\$1" >> "$T/ssh-hosts"; shift
 export PATH="$T/bb:\$PATH" CEC_DIR="$T/home/root/cec-volume" HOOKDIR="$T/var/lib/webosbrew/init.d" RUNDIR="$T/tmp"
 export APP_BASES="$T/media/developer/apps/usr/palm/applications" CEC_ALLOW_NONROOT=1 TRK_DIR="$T/home/root/volume-osd"
@@ -115,7 +119,7 @@ done >> "$T/mounts"
 printf '#!/bin/sh\ncat > "%s/clipboard"\n' "$T" > "$T/bin/pbcopy"
 chmod +x "$T/bin/pbcopy"
 ver=$(sed -n 's/^VERSION = "\(.*\)"$/\1/p' "$ROOT/backend/cec_volume_bridge.py")
-if out=$(REPORT_FILE=$T/report.txt "$INST" root@192.0.2.10 report 2>&1); then rc=0; else rc=$?; fi
+if out=$(FAKE_SSH_WARN=1 REPORT_FILE=$T/report.txt "$INST" root@192.0.2.10 report 2>&1); then rc=0; else rc=$?; fi
 R=$T/report.txt
 show "$(head -n 8 "$R")"
 check "report: exit 0" test "$rc" = 0

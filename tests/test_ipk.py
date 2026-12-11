@@ -219,6 +219,21 @@ class IpkTest(unittest.TestCase):
         self.assertIn("'version' is missing", run("info", bad).stderr)
         self.assertEqual(run("bogus").returncode, 2)
 
+    def test_multiline_description_sanitized_in_control(self):
+        copy = os.path.join(self.tmp, "app_nl")
+        shutil.copytree(APP, copy)
+        info_path = os.path.join(copy, "appinfo.json")
+        with open(info_path) as f:
+            info = json.load(f)
+        info["appDescription"] = "Line one\nInjected: bad\r\nLine three"
+        with open(info_path, "w") as f:
+            json.dump(info, f)
+        control_tgz = ar_members(self.build(copy, "nl.ipk"))[1]["data"]
+        with tarfile.open(fileobj=io.BytesIO(control_tgz)) as t:
+            text = t.extractfile("./control").read().decode()
+        self.assertNotIn("\nInjected:", text)
+        self.assertIn("Description: Line one Injected: bad Line three\n", text)
+
 
 if __name__ == "__main__":
     unittest.main()

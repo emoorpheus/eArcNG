@@ -130,10 +130,11 @@ proc_alive() { # процесс жив и не зомби (фоновый luna-s
 	[ -n "$st" ] && [ "$st" != Z ]
 }
 
-app_ready() { # $1 - каталог app/ из архива, $2 - версия, $3 - backend/: файлы на месте, applicationManager знает
+app_ready() { # $1 - app/ dir from archive, $2 - version, $3 - backend/: files match and applicationManager knows it
 	dir=$(find_app "$APP_ID") || return 1
 	python3 "$IPKPY" same "$1" "$dir" "$3" || return 1
-	luna luna://com.webos.applicationManager/getAppInfo "{\"id\":\"$APP_ID\"}" | grep -q "\"version\" *: *\"$2\""
+	ver_re=$(printf '%s' "$2" | sed 's/\./\\./g')
+	luna luna://com.webos.applicationManager/getAppInfo "{\"id\":\"$APP_ID\"}" | grep -q "\"version\" *: *\"$ver_re\""
 }
 
 install_app() { # $1 - каталог app/, $2 - backend/ из архива: собрать IPK (бэкенд внутри) и поставить (как ares-install)
@@ -151,7 +152,7 @@ install_app() { # $1 - каталог app/, $2 - backend/ из архива: с�
 	while [ "$n" -lt "$INSTALL_WAIT" ]; do
 		sleep 1
 		n=$((n + 1))
-		if grep -qE '"errorCode"|"returnValue" *: *false' "$INSTALL_LOG"; then
+		if grep -qE '"errorCode" *: *(-?[1-9]|"[^"])|"returnValue" *: *false' "$INSTALL_LOG"; then
 			result=failed
 		elif grep -qE '"state" *: *"installed"|"statusValue" *: *30[,}]' "$INSTALL_LOG" || app_ready "$src" "$ver" "$bsrc"; then
 			result=ok
@@ -198,11 +199,19 @@ restore_old_app() { # index.html eARC Volume Overlay заменён (есть in
 	fi
 }
 
-install_backend() { # $1 - каталог с файлами бэкенда (backend/ архива или пакета приложения)
+install_file() { # atomic copy with 0755 permissions ($1 = src, $2 = dst)
+	tmp="$2.tmp.$$"
+	cp "$1" "$tmp"
+	chmod 755 "$tmp"
+	mv -f "$tmp" "$2"
+}
+
+install_backend() { # $1 - directory with backend files (archive or app package backend/)
 	mkdir -p "$DIR" "$HOOKDIR"
-	cp "$1/cec_volume_bridge.py" "$1/remote-setup.sh" "$1/native-osd.sh" "$DIR/"
-	cp "$1/95-cec-volume-bridge" "$HOOK"
-	chmod 755 "$DIR/cec_volume_bridge.py" "$DIR/remote-setup.sh" "$DIR/native-osd.sh" "$HOOK"
+	for f in cec_volume_bridge.py remote-setup.sh native-osd.sh; do
+		install_file "$1/$f" "$DIR/$f"
+	done
+	install_file "$1/95-cec-volume-bridge" "$HOOK"
 }
 
 bridge_version() { # VERSION из cec_volume_bridge.py (без запуска python)
@@ -270,7 +279,8 @@ cmd_status() {
 	for c in /dev/cec*; do
 		if [ -e "$c" ]; then cec="$cec$c "; fi
 	done
-	echo "python3: $py; cec: ${cec:-none}; args: $(cat "$DIR/args" 2>/dev/null || echo none)"
+	args_val=$(cat "$DIR/args" 2>/dev/null || true)
+	echo "python3: $py; cec: ${cec:-none}; args: ${args_val:-none}"
 	ui=$(ui_mode)
 	if [ "$ui" = native ]; then
 		echo "ui: native (QML patch $(native_state)$([ -e "$DIR/no-native" ] && echo ', disabled after a failed attempt'))"
@@ -317,8 +327,21 @@ cmd_args() {
 	fi
 	[ -f "$DIR/cec_volume_bridge.py" ] || die "backend not installed"
 	if [ "$1" = --clear ]; then
+		[ $# -eq 1 ] || die "--clear takes no other flags"
 		: > "$DIR/args"
 	else
+		nl='
+'
+		for a in "$@"; do
+			case $a in
+				*' '* | *'	'* | *"$nl"*)
+					die "options in args cannot contain spaces or newlines: $a"
+					;;
+				-h | --help | --version | --probe | --print-config | --replay | --replay=* | --replay-speed | --replay-speed=* | --exit-after | --exit-after=* | --ui | --ui=* | --pidfile | --pidfile=* | --log-file | --log-file=*)
+					die "flag '$a' cannot be saved in args (use 'ui' for display mode)"
+					;;
+			esac
+		done
 		python3 "$DIR/cec_volume_bridge.py" --print-config "$@" >/dev/null || die "invalid options - args unchanged"
 		printf '%s\n' "$*" > "$DIR/args"
 	fi
@@ -327,11 +350,19 @@ cmd_args() {
 	cmd_status
 }
 
+wait_bridge() { # wait up to 3s for the bridge to write its pidfile and come up
+	n=0
+	while ! bridge_pid >/dev/null && [ "$n" -lt 3 ]; do
+		sleep 1
+		n=$((n + 1))
+	done
+}
+
 restart_if_enabled() {
 	if [ ! -e "$DIR/disable" ]; then
 		stop_bridge
 		start_bridge
-		sleep 1
+		wait_bridge
 	fi
 }
 
@@ -350,8 +381,8 @@ cmd_ui() {
 			if [ "$trk" != none ]; then
 				die "trk501 lg-soundbar-volume-osd is $trk - it patches the same QML files. Disable it: touch $TRK_DIR/disable && reboot"
 			fi
-			rm -f "$DIR/no-native"
 			sh "$DIR/native-osd.sh" check || die "staying with the overlay"
+			rm -f "$DIR/no-native"
 			if [ -e "$DIR/disable" ]; then
 				# без моста патченый индикатор показывал бы устаревшее число: патч поставит enable (хук)
 				echo native > "$DIR/ui"
@@ -498,7 +529,7 @@ cmd_activate() {
 	else
 		stop_bridge
 		start_bridge
-		sleep 2
+		wait_bridge
 	fi
 }
 
@@ -507,16 +538,20 @@ cmd_uninstall() {
 		kill "$pid" 2>/dev/null || true
 		rm -f "$SWITCH_PID"
 	fi
+	for pid in $(proc_find "*$DIR/native-osd.sh*"); do
+		kill "$pid" 2>/dev/null || true
+	done
 	stop_bridge
 	rm -f "$HOOK"
 	if [ "$(native_state)" = active ]; then
 		sh "$DIR/native-osd.sh" revert || true
 	fi
 	remove_app
-	# eARC Volume Overlay (если остался): штатные файлы и автозапуск его watcher.js - как до установки
+	# eARC Volume Overlay (if still installed): restore stock files and re-enable its watcher.js hook
 	if old=$(find_app "$OLD_APP_ID"); then
 		restore_old_app
 		if [ -f "$old/runtime/91-earc-volume-overlay" ]; then
+			mkdir -p "$HOOKDIR"
 			ln -sf "$old/runtime/91-earc-volume-overlay" "$STOCK_HOOK"
 			sh "$STOCK_HOOK" || true
 			echo "eARC Volume Overlay: its watcher.js is enabled again"
@@ -533,9 +568,12 @@ case ${1:-status} in
 		cmd_status
 		;;
 	enable)
+		if [ ! -f "$DIR/cec_volume_bridge.py" ] || [ ! -f "$HOOK" ]; then
+			die "backend not installed"
+		fi
 		stop_stock_watcher
 		start_bridge
-		sleep 1
+		wait_bridge
 		cmd_status
 		;;
 	disable)
@@ -543,17 +581,20 @@ case ${1:-status} in
 		touch "$DIR/disable"
 		stop_bridge
 		if [ "$(native_state)" = active ]; then
-			# без моста патченый индикатор показывал бы устаревшее число; enable поставит патч снова
-			# (в stderr: первая строка stdout - состояние для экрана настроек оверлея)
+			# without the bridge the patched indicator would show a stale number; enable re-applies it
+			# (stderr only: first stdout line is the state for the settings screen)
 			echo "reverting the native OSD patch (bridge disabled): the TV interface restarts" >&2
 			sh "$DIR/native-osd.sh" revert >&2 || true
 		fi
 		cmd_status
 		;;
 	restart)
+		if [ ! -f "$DIR/cec_volume_bridge.py" ] || [ ! -f "$HOOK" ]; then
+			die "backend not installed"
+		fi
 		stop_bridge
 		start_bridge
-		sleep 1
+		wait_bridge
 		cmd_status
 		;;
 	status) cmd_status ;;
@@ -571,7 +612,8 @@ case ${1:-status} in
 	ui)
 		shift
 		if [ -n "${EARCNG_REOPEN:-}" ]; then
-			# фоновое переключение с экрана настроек: при любом исходе (и при ошибке) открыть экран снова
+			# background switch from settings screen: record actual PID (in case setsid forked) and reopen on any outcome
+			echo "$$" > "$SWITCH_PID"
 			set +e
 			(
 				set -e

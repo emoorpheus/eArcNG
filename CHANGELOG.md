@@ -4,6 +4,55 @@ All notable changes to eArcNG.
 
 ## [Unreleased]
 
+## [1.1.4] - 2026-12-11
+
+End-to-end systems audit fixes, boot/standby-wake resilience improvements, and TV autostart documentation. Checked on
+one TV (LG OLED65M59LA, webOS 10.3.0, Sony HT-A8000 on eARC): updating 1.1.3 → 1.1.4 via `earcng.sh install` built
+and installed app 1.1.4, cleanly shut down the previous bridge and started bridge 1.1.4 within ~0.4 s, kept
+`ui native` (QML patch active) and `args`, detected `/dev/cec0`, `soundOutput: external_arc`, baseline volume 14 and
+all 9 remote inputs with 0 bytes in `.err`; verified idempotent hook (1 process) and rejection of `args --ui native`.
+
+### Fixed
+- `NativeSink` / `Hub`: cleared deferred (`skipped`) ARC volume when switching away from ARC or losing TV audio
+  state, preventing a stale soundbar level from being applied to TV speakers on unmute; dropped queued `pending`
+  `setVolume` calls immediately when native sync disables; synchronized `NativeSink.refresh()`/`active()` and
+  `Hub.tv_mute` accesses under locks.
+- `AudioSubscriber`: pre-loaded `libc` / `prctl` with explicit 64-bit `c_ulong` argument types at module import
+  (avoiding multithreaded `dlopen` deadlock inside `preexec_fn` and ARM64 ABI issues); closed PTY `master` fd if
+  `subprocess.Popen` fails; validated `isinstance(obj, dict)` with `raw_decode` and capped line buffer size.
+- `cec_volume_bridge.py`: added non-blocking `fcntl.flock` lockfile around `--pidfile` (with atomic writes) to prevent
+  duplicate bridge instances; ensured clean worker-thread teardown on `SIGTERM` and `--exit-after`; fixed lost
+  wakeup race in `EimPoller.__call__`; rejected `NaN`, `Inf`, and negative float CLI options; matched multiline
+  whitespace in `luna-send` rejection detection; kept long volume holds alive on evdev autorepeat (`val == 2`);
+  skipped log rotation on non-regular files such as `/dev/null`.
+- `backend/native-osd.sh`: verified `exterior && !syncable` presence before patching and `root.shownVolume` after;
+  added concurrency lock (`mkdir` + stale PID check) around `apply`/`revert`; required both QML files mounted and
+  marked for `active` status; used fixed-string `grep -F` in `mounted()`; cleaned up `$TMP` on `mount --bind` error.
+- `backend/remote-setup.sh`: rejected daemon-breaking flags (`--ui`, `--help`, `--version`, `--probe`, etc.) and
+  whitespace-containing values in `args`; checked backend installation before `enable`/`restart` and polled for
+  bridge startup (`wait_bridge`); preserved `$DIR/no-native` when `native-osd.sh check` fails; installed backend
+  files atomically with mode `0755`; stopped child `native-osd.sh` processes on `uninstall` and ensured `$HOOKDIR`
+  exists before restoring the stock hook; displayed `args: none` when `$DIR/args` is empty; avoided false failure on
+  `"errorCode":0`; recorded actual `$$` in `$SWITCH_PID` for `EARCNG_REOPEN`.
+- `app/overlay.js`: hid indicator mode buttons on `error`/`unknown` status replies; invalidated in-flight status
+  checks when starting the **Test** demo; tracked setup focus timer via `later('setupFocus', ...)`; rejected `null`,
+  empty string, and boolean values in `accept()` and `num()`; trimmed whitespace-only `stderrString` before falling
+  back to `errorText`.
+- `tools/earcng.sh`: redacted TV address/host in `report` output (preventing SSH warnings/errors from leaking the TV
+  IP); replaced Bash-specific `printf '%q'` with POSIX single-quote escaping compatible with Bash 3.2–5.2+ and
+  BusyBox `sh`.
+- `backend/ipk.py` & `tools/make-release.py`: used atomic `os.replace()` with temp-file cleanup on failure; sanitized
+  newlines in IPK `control` metadata fields.
+- `backend/95-cec-volume-bridge`: ignored log-write errors in `note()`.
+- Documentation: updated README release badges (`v1.1.2` → `v1.1.3`) and fixed `CHANGELOG.md` comparison links.
+
+### Changed
+- Boot & standby-wake resilience: returning to an ARC `soundOutput` now schedules a fresh CEC `05:71`
+  `<Give Audio Status>` baseline query; `InputWatcher` rescans `/dev/input/event*` every 5 s while no remote devices
+  are open yet (30 s once open).
+- Documentation (`README.md`, `README.ru.md`): added a dedicated **TV Power-On & Autostart** section covering cold
+  boot, Quick Start+ warm wake, measured timings, required TV settings, and non-rooted webOS limitations.
+
 ## [1.1.3] - 2026-12-08
 
 Reliability fixes from a full code audit. Checked on one TV (LG OLED65M59LA, webOS 10.3.0, Sony HT-A8000 on eARC):
@@ -193,7 +242,10 @@ the settings screen with the screen reopening, all settings screen buttons, `rep
   and an issue form for it.
 - Tests without a TV (Python, Node, BusyBox ash, ssh stub, Bash 3.2, shellcheck), run in CI.
 
-[Unreleased]: https://github.com/emoorpheus/earcng/compare/v1.1.1...HEAD
+[Unreleased]: https://github.com/emoorpheus/earcng/compare/v1.1.4...HEAD
+[1.1.4]: https://github.com/emoorpheus/earcng/releases/tag/v1.1.4
+[1.1.3]: https://github.com/emoorpheus/earcng/releases/tag/v1.1.3
+[1.1.2]: https://github.com/emoorpheus/earcng/releases/tag/v1.1.2
 [1.1.1]: https://github.com/emoorpheus/earcng/releases/tag/v1.1.1
 [1.1.0]: https://github.com/emoorpheus/earcng/releases/tag/v1.1.0
 [1.0.0]: https://github.com/emoorpheus/earcng/releases/tag/v1.0.0

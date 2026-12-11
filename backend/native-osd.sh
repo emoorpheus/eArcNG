@@ -18,15 +18,43 @@ LOG=${RUNDIR:-/tmp}/cec-volume-bridge.log
 SETTLE=${SM_SETTLE:-15}               # секунд ждать surface-manager после перезапуска (как trk501)
 VOL=$VIEWS/volume/StarfishVolume.qml
 VIEW=$VIEWS/StarfishVolumeView.qml
+LOCK=${TMP}.lock
 MARK='// cec-volume-bridge: native volume OSD patch (method: trk501/lg-soundbar-volume-osd)'
 
 note() { echo "$(date '+%Y-%m-%d %H:%M:%S') native-osd: $*" >> "$LOG" 2>/dev/null || true; }
 say() { echo "native OSD: $*"; }
-mounted() { grep -q " $1 " "$MOUNTS" 2>/dev/null; }
+mounted() { grep -qF " $1 " "$MOUNTS" 2>/dev/null; }
+
+acquire_lock() {
+	if mkdir "$LOCK" 2>/dev/null; then
+		echo "$$" > "$LOCK/pid"
+		return 0
+	fi
+	lpid=$(cat "$LOCK/pid" 2>/dev/null || true)
+	case $lpid in
+		'' | *[!0-9]*) ;;
+		*) if tr '\0' ' ' 2>/dev/null < "/proc/$lpid/cmdline" | grep -qF native-osd.sh; then return 1; fi ;;
+	esac
+	rm -rf "$LOCK"
+	mkdir "$LOCK" 2>/dev/null || return 1
+	echo "$$" > "$LOCK/pid"
+}
+
+release_lock() {
+	if [ "$(cat "$LOCK/pid" 2>/dev/null || true)" = "$$" ]; then
+		rm -rf "$LOCK"
+	fi
+}
 
 state() {
-	if mounted "$VOL" || mounted "$VIEW"; then
-		if grep -qF "$MARK" "$VOL" 2>/dev/null; then echo active; else echo foreign; fi
+	if mounted "$VOL" && mounted "$VIEW"; then
+		if grep -qF "$MARK" "$VOL" 2>/dev/null && grep -qF "$MARK" "$VIEW" 2>/dev/null; then
+			echo active
+		else
+			echo foreign
+		fi
+	elif mounted "$VOL" || mounted "$VIEW"; then
+		echo foreign
 	else
 		echo inactive
 	fi
@@ -39,18 +67,26 @@ make_patch() {
 		echo "QML files not found ($VIEWS) - firmware without QML compositor (webOS 11 = Flutter)"
 		return 1
 	fi
+	if ! grep -qF "exterior && !syncable" "$VOL"; then
+		echo "StarfishVolume.qml: 'exterior && !syncable' not found - firmware QML differs"
+		return 1
+	fi
 	mkdir -p "$out" || return 1
 	cp "$VOL" "$out/StarfishVolume.qml" && cp "$VIEW" "$out/StarfishVolumeView.qml" || return 1
-	# 1. число и полоса больше не скрываются для внешних выходов, стрелки +/- уходят
+	# 1. show volume number and bar for external outputs too, removing +/- arrows
 	sed -i 's/exterior && !syncable/false/g' "$out/StarfishVolume.qml"
-	# 2. показывается shownVolume вместо живого счётчика ТВ
+	# 2. display shownVolume instead of the live TV key-press counter
 	sed -i -e 's/LS\.audioService\.volume\([^A-Za-z]\)/root.shownVolume\1/g' \
 		-e 's/^\(    id: root\)$/\1\n    property int shownVolume: LS.audioService.volume/' "$out/StarfishVolume.qml"
-	# 3. для ARC shownVolume берёт только значения не от нажатий (cause setVolume = реальная громкость)
+	# 3. on ARC, shownVolume accepts only non-key-press updates (cause setVolume = real volume)
 	sed -i -e 's/LS\.audioService\.volume\([^A-Za-z]\)/volume.shownVolume\1/g' \
 		-e 's/^\(    function updateVisibility() {\)$/\1\n        if (!(volume.exterior \&\& (LS.audioService.cause === "volumeUp" || LS.audioService.cause === "volumeDown")))\n            volume.shownVolume = LS.audioService.volume;/' "$out/StarfishVolumeView.qml"
-	if grep -q "exterior && !syncable" "$out/StarfishVolume.qml"; then
+	if grep -qF "exterior && !syncable" "$out/StarfishVolume.qml"; then
 		echo "StarfishVolume.qml: 'exterior && !syncable' left after replacement"
+		return 1
+	fi
+	if ! grep -qF "root.shownVolume" "$out/StarfishVolume.qml"; then
+		echo "StarfishVolume.qml: no LS.audioService.volume reference replaced"
 		return 1
 	fi
 	if [ "$(grep -c 'property int shownVolume' "$out/StarfishVolume.qml")" != 1 ]; then
@@ -95,6 +131,10 @@ cmd_check() {
 }
 
 cmd_apply() {
+	acquire_lock || { say "another native-osd.sh operation is already running"; return 1; }
+	trap 'release_lock' EXIT
+	trap 'release_lock; exit 130' INT
+	trap 'release_lock; exit 143' TERM
 	case $(state) in
 		active) say "already active"; return 0 ;;
 		foreign) say "QML files are bind-mounted by something else (trk501?) - not touching them"; return 1 ;;
@@ -112,11 +152,13 @@ cmd_apply() {
 		return 1
 	fi
 	if ! mount --bind "$TMP/StarfishVolume.qml" "$VOL"; then
+		rm -rf "$TMP"
 		say "mount --bind failed"
 		return 1
 	fi
 	if ! mount --bind "$TMP/StarfishVolumeView.qml" "$VIEW"; then
 		umount "$VOL" 2>/dev/null
+		rm -rf "$TMP"
 		say "mount --bind failed"
 		return 1
 	fi
@@ -125,7 +167,7 @@ cmd_apply() {
 		say "active"
 		return 0
 	fi
-	# интерфейс не поднялся: оригинал назад и больше не пытаться автоматически (как trk501)
+	# surface-manager did not recover: restore originals and disable automatic native retries
 	umount "$VOL" 2>/dev/null
 	umount "$VIEW" 2>/dev/null
 	rm -rf "$TMP"
@@ -137,6 +179,10 @@ cmd_apply() {
 }
 
 cmd_revert() {
+	acquire_lock || { say "another native-osd.sh operation is already running"; return 1; }
+	trap 'release_lock' EXIT
+	trap 'release_lock; exit 130' INT
+	trap 'release_lock; exit 143' TERM
 	case $(state) in
 		inactive) say "inactive"; return 0 ;;
 		foreign) say "QML files are bind-mounted by something else (trk501?) - not touching them"; return 1 ;;

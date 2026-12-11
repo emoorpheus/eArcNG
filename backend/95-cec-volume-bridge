@@ -11,7 +11,7 @@ PIDFILE=$RUNDIR/cec-volume-bridge.pid
 LOG=$RUNDIR/cec-volume-bridge.log
 ERR=$RUNDIR/cec-volume-bridge.err   # stderr: ошибки флагов в args, трейсбеки
 
-note() { echo "$(date '+%Y-%m-%d %H:%M:%S') hook: $*" >> "$LOG"; }
+note() { echo "$(date '+%Y-%m-%d %H:%M:%S') hook: $*" >> "$LOG" 2>/dev/null || true; }
 
 [ -e "$DIR/disable" ] && exit 0
 [ -f "$BRIDGE" ] || exit 0

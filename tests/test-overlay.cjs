@@ -868,4 +868,55 @@ assert.ok(read('tools/earcng.sh').includes('/' + APP_ID + '/appinfo.json'), 'pre
   assert.equal(el.test.attrs['aria-disabled'], 'false');
 }
 
+// 15. Audit regression tests: modes hidden on error/unknown, Test cancels checking, strict numeric validation, trimmed stderr
+{
+  // Error or unknown reply hides mode buttons and moves focus back to toggle
+  let cb = null;
+  setup({ palm: 'en-US', exec: (cmd, fn) => { cb = fn; } });
+  cb(null, QN);
+  assert.equal(el.modes.hidden, false);
+  el['ui-overlay'].focus();
+  el.toggle.onclick();
+  cb(new Error('hbchannel: permission denied'));
+  assert.equal(el.status.textContent, 'Error');
+  assert.equal(el.modes.hidden, true, 'error state must hide System/Overlay buttons');
+  assert.equal(doc.activeElement, el.toggle, 'focus must move off hidden mode button to toggle');
+
+  setup({ palm: 'en-US', exec: (cmd, fn) => { cb = fn; } });
+  cb(null, QN);
+  assert.equal(el.modes.hidden, false);
+  el.toggle.onclick();
+  cb(null, 'bogus-state\n');
+  assert.equal(el.status.textContent, 'Unknown');
+  assert.equal(el.modes.hidden, true, 'unknown state must hide System/Overlay buttons');
+
+  // Clicking Test during initial checking invalidates the in-flight callback so it cannot start switching poll during demo
+  let execCalls = 0, firstCb = null;
+  setup({ palm: 'en-US', exec: (cmd, fn) => { execCalls++; if (execCalls === 1) firstCb = fn; } });
+  el.test.onclick();
+  assert.equal(doc.body.className, 'overlay-mode');
+  firstCb(null, 'switching\nui: overlay\nqml: yes\n');
+  advance(3500);
+  assert.equal(execCalls, 1, 'stale checking reply during demo must not schedule switching poll');
+  cancelTimers();
+
+  // Accept/num reject null, empty string, and booleans instead of coercing them to 0/1
+  const bad = instance({ src: 'cec', sid: 'v1', seq: 1, volume: 30, fade: '', keep: '' });
+  assert.equal(el['osd-value'].textContent, '30');
+  assert.equal(el.osd.style.props['--osd-fade'], '150ms', 'empty fade must fall back to default 150ms');
+  bad.relaunch({ src: 'cec', sid: 'v1', seq: 2, volume: null });
+  assert.equal(el['osd-value'].textContent, '30', 'volume: null must be rejected');
+  bad.relaunch({ src: 'cec', sid: 'v1', seq: 3, volume: '' });
+  assert.equal(el['osd-value'].textContent, '30', 'volume: "" must be rejected');
+  bad.relaunch({ src: 'cec', sid: 'v1', seq: 4, volume: true });
+  assert.equal(el['osd-value'].textContent, '30', 'volume: true must be rejected');
+  cancelTimers();
+
+  // Whitespace-only stderrString falls back to errorText
+  const lbr = setup({ palm: 'en-US', exec: null, bridge: true });
+  lbr.bridges[1].onservicecallback(JSON.stringify({ returnValue: false, stderrString: '  \n\t ', errorText: 'Denied method call "exec"' }));
+  assert.match(el.details.textContent, /Denied method call "exec"/, 'whitespace-only stderrString must fall back to errorText');
+  cancelTimers();
+}
+
 console.log('overlay lifecycle tests: ALL PASSED');

@@ -41,15 +41,47 @@ tv() { ssh "${SSH_OPTS[@]}" "$TV" "$@"; }
 # shellcheck disable=SC2029
 tv_tty() { ssh -t "${SSH_OPTS[@]}" "$TV" "$@"; }
 
-# флаги -> строка для удалённого sh (пустой список -> пустая строка, а не '')
+# POSIX single-quote escaping for remote BusyBox sh (Bash 3.2+ and 5.2+ safe; empty input -> empty output)
 quote_args() {
-	if [[ $# -gt 0 ]]; then printf '%q ' "$@"; fi
+	local arg out
+	if [[ $# -eq 0 ]]; then return 0; fi
+	for arg in "$@"; do
+		out=""
+		while [[ $arg == *"'"* ]]; do
+			out+="${arg%%\'*}'\\''"
+			arg=${arg#*\'}
+		done
+		printf "'%s%s' " "$out" "$arg"
+	done
+}
+
+redact_tv() {
+	local host=${1#*@}
+	if [[ $host != *.* && $host != *:* ]]; then
+		host=""
+	fi
+	REDACT_TV=$1 REDACT_HOST=$host awk '
+	function suball(s, needle, repl,    i, out, n) {
+		if (needle == "") return s
+		n = length(needle)
+		out = ""
+		while ((i = index(s, needle)) > 0) {
+			out = out substr(s, 1, i - 1) repl
+			s = substr(s, i + n)
+		}
+		return out s
+	}
+	{
+		$0 = suball($0, ENVIRON["REDACT_TV"], "<TV>")
+		$0 = suball($0, ENVIRON["REDACT_HOST"], "<TV>")
+		print
+	}'
 }
 
 check() {
 	echo "== preflight on ${1:-$TV}"
 	tv 'sh -s' <<'TVEOF'
-grep -E '^(PRETTY_NAME|VERSION)=' /etc/os-release
+grep -E '^(PRETTY_NAME|VERSION)=' /etc/os-release 2>/dev/null || true
 # QML_VIEWS/APP_BASES/HOOKDIR/TRK_DIR задаются только в тестах на ПК
 if [ -f "${QML_VIEWS:-/usr/lib/qml/WebOSCompositor/views}/volume/StarfishVolume.qml" ]; then
 	echo "UI: QML compositor (webOS TV <= 10.x) - the system indicator can show the real volume (ui native)"
@@ -136,8 +168,8 @@ TVEOF
 		echo
 		echo "== log"
 		tv "sh '$STAGE/backend/remote-setup.sh' log" || echo "(failed: exit $?)"
-		tv "rm -rf '$STAGE'" || true
-	} 2>&1 | tee "$file"
+		tv "rm -rf '$STAGE'" >/dev/null 2>&1 || true
+	} 2>&1 | redact_tv "$TV" | tee "$file"
 	echo
 	echo "Saved: $file"
 	if command -v pbcopy >/dev/null 2>&1 && pbcopy < "$file"; then
@@ -160,8 +192,10 @@ upload() {
 }
 
 install_from_stage() {
+	local force_q
+	force_q=$(quote_args "${FORCE:-}")
 	echo "== install"
-	tv "FORCE='${FORCE:-}' sh '$STAGE/backend/remote-setup.sh' install '$STAGE'; rc=\$?; rm -rf '$STAGE'; exit \$rc"
+	tv "FORCE=${force_q% } sh '$STAGE/backend/remote-setup.sh' install '$STAGE'; rc=\$?; rm -rf '$STAGE'; exit \$rc"
 }
 
 # remote-setup.sh <действие> на ТВ. Без установленного бэкенда (например, приложение поставлено через Homebrew

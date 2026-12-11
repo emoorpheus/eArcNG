@@ -220,6 +220,13 @@ check "invalid flag rejected" test "$rc" != 0 -a "$(cat "$CEC_DIR/args")" = "$be
 check "rejection is explained" grep -q 'unrecognized arguments: --bogus' <<<"$out"
 if out=$($RS args --off 1 2>&1); then rc=0; else rc=$?; fi
 check "abbreviation --off is not silently --offset-file" test "$rc" != 0
+for bad_arg in "--ui native" "--version" "--help" "--probe"; do
+	# shellcheck disable=SC2086
+	if out=$($RS args $bad_arg 2>&1); then rc=0; else rc=$?; fi
+	check "forbidden args flag ($bad_arg) rejected" test "$rc" != 0 -a "$(cat "$CEC_DIR/args")" = "$before"
+done
+if out=$($RS args --cec-log "bad path" 2>&1); then rc=0; else rc=$?; fi
+check "whitespace inside single arg rejected" test "$rc" != 0 -a "$(cat "$CEC_DIR/args")" = "$before"
 echo "--bogus-flag" > "$CEC_DIR/args"
 out=$($RS restart)
 check "bad args file -> stopped" test "$(head -n1 <<<"$out")" = stopped
@@ -390,6 +397,16 @@ out=$($RS switch native)
 check "  ... switch native: reason in 'switch error'" grep -q '^switch error: not applicable - LS.audioService.volume is used in an unexpected form' <<<"$out"
 check "  ... nothing started" test "$(head -n 1 <<<"$out")" = running -a "$(patched)" = 0
 cp "$ROOT/tests/fixtures/qml/views/volume/StarfishVolume.qml" "$VIEWS/volume/StarfishVolume.qml"
+# Missing 'exterior && !syncable' must be rejected (0 matches is not a valid patch)
+sed 's/exterior && !syncable/otherFlag/g' "$VIEWS/volume/StarfishVolume.qml" > "$T/no-ext.qml"
+cp "$T/no-ext.qml" "$VIEWS/volume/StarfishVolume.qml"
+touch "$CEC_DIR/no-native"
+if out=$($RS ui native 2>&1); then rc=0; else rc=$?; fi
+check "QML without 'exterior && !syncable' -> refused" test "$rc" != 0
+check "  ... reason explains missing condition" grep -q "exterior && !syncable.*not found" <<<"$out"
+check "  ... failed check keeps existing no-native" test -e "$CEC_DIR/no-native"
+rm -f "$CEC_DIR/no-native"
+cp "$ROOT/tests/fixtures/qml/views/volume/StarfishVolume.qml" "$VIEWS/volume/StarfishVolume.qml"
 if out=$(QML_VIEWS=$T/no-such-dir $NO check); then rc=0; else rc=$?; fi
 check "no QML files (webOS 11 Flutter) -> not applicable" test "$rc" != 0
 check "  ... reason" grep -q 'QML files not found' <<<"$out"
@@ -401,6 +418,16 @@ if out=$($NO revert); then rc=0; else rc=$?; fi
 check "  ... revert does not touch it" test "$rc" != 0 -a "$(patched)" = 1
 grep -v " $VIEWS/" "$MOUNTS_FILE" > "$MOUNTS_FILE.new"
 mv "$MOUNTS_FILE.new" "$MOUNTS_FILE"
+# Concurrent lock held by a live native-osd.sh process blocks overlapping apply
+mkdir -p "${QML_TMP}.lock"
+sh -c 'sleep 3; true' "$CEC_DIR/native-osd.sh" </dev/null >/dev/null 2>&1 &
+LOCKPID=$!
+echo "$LOCKPID" > "${QML_TMP}.lock/pid"
+if out=$($NO apply 2>&1); then rc=0; else rc=$?; fi
+kill "$LOCKPID" 2>/dev/null || true
+wait "$LOCKPID" 2>/dev/null || true
+rm -rf "${QML_TMP}.lock"
+check "concurrent native-osd.sh apply refused by lock" test "$rc" != 0 -a -n "$(grep 'already running' <<<"$out")"
 # shellcheck disable=SC2086
 $RS args $BASE >/dev/null
 
@@ -414,6 +441,7 @@ out=$($RS args --clear)
 while IFS= read -r line; do echo "     | $line"; done <<<"$out"
 check "args --clear" test ! -s "$CEC_DIR/args"
 check "defaults -> running" grep -qx running <<<"$out"
+check "empty args shows 'args: none' in status" grep -q 'args: none$' <<<"$out"
 
 echo "== uninstall"
 $RS ui native >/dev/null

@@ -1270,6 +1270,198 @@ class AuditFixes(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(hub.raw, 15)
 
+    def test_native_skipped_cleared_when_leaving_arc(self):
+        with tempfile.TemporaryDirectory() as d:
+            qml, mounts = os.path.join(d, "StarfishVolume.qml"), os.path.join(d, "mounts")
+            with open(qml, "w") as f:
+                f.write("    property int shownVolume: LS.audioService.volume\n")
+            with open(mounts, "w") as f:
+                f.write("tmpfs %s tmpfs rw 0 0\n" % qml)
+            os.environ["CEC_QML_FILE"], os.environ["CEC_MOUNTS"] = qml, mounts
+            try:
+                b._LOG["path"] = None
+                clock = Clock()
+                sink = b.NativeSink(dry_run=True, clock=clock)
+                hub = b.Hub(lambda p: None, cfg(), clock=clock, wall=lambda: clock.t + 1.7e9, native=sink)
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    hub.set_output("external_arc")
+                    hub.set_tv_state(15, True)               # TV muted on ARC
+                    hub.on_report(0x41, "cec")               # soundbar reports 65 (unmuted) -> deferred in skipped
+                    self.assertEqual(sink.skipped, 65)
+                    hub.set_output("tv_speaker")             # switch away from ARC
+                    self.assertIsNone(sink.skipped)
+                    hub.set_tv_state(10, False)              # unmute TV speakers -> must NOT push 65
+            finally:
+                del os.environ["CEC_QML_FILE"], os.environ["CEC_MOUNTS"]
+        self.assertEqual(buf.getvalue().strip(), "", "stale ARC volume must never be flushed on tv_speaker")
+
+    def test_native_disabled_drops_pending_setvolume(self):
+        with tempfile.TemporaryDirectory() as d:
+            fake, rec, osd = os.path.join(d, "luna-send"), os.path.join(d, "calls"), os.path.join(d, "native-osd.sh")
+            with open(fake, "w") as f:
+                f.write('#!/bin/sh\necho "$4" >> "%s"\nsleep 0.15\necho \'{"returnValue":false,"errorText":"no"}\'\n' % rec)
+            with open(osd, "w") as f:
+                f.write('echo reverted\n')
+            os.chmod(fake, 0o755)
+            b._LOG["path"] = None
+            os.environ["CEC_DIR"] = d
+            try:
+                sink = b.NativeSink(timeout=2.0)
+            finally:
+                del os.environ["CEC_DIR"]
+            sink.luna = fake
+            sink.tv_state(20, False)
+            # Trigger 1st and 2nd rejections cleanly, then queue a 4th value while the 3rd is in flight
+            for v in (21, 22):
+                sink.push(v, True, "key")
+                time.sleep(0.25)
+            sink.push(23, True, "key")
+            time.sleep(0.05)                                 # 23 is now in flight
+            sink.push(24, True, "key")                       # queued in pending while 3rd call is in flight
+            time.sleep(0.35)
+            with open(rec) as f:
+                calls = f.read().splitlines()
+        self.assertIsNotNone(sink.disabled)
+        self.assertEqual(calls, ['{"volume":21}', '{"volume":22}', '{"volume":23}'],
+                         "pending 4th setVolume must be dropped once native sync disables")
+
+    def test_audio_subscriber_ignores_non_dict_and_closes_master_on_popen_error(self):
+        rec = Audio.Rec()
+        a = b.AudioSubscriber(rec)
+        a.handle(b"[1, 2, 3]")
+        a.handle(b'"just a string"')
+        a.handle(b'{"soundOutput":"external_arc","volume":12,"muteStatus":false} trailing')
+        self.assertEqual(rec.outputs, ["external_arc"])
+        self.assertEqual(rec.tv, [(12, False)])
+        # Verify PTY master fd is closed if subprocess.Popen fails
+        opened, closed = [], []
+        orig_openpty, orig_close, orig_popen, orig_which = os.openpty, os.close, subprocess.Popen, b.shutil.which
+        try:
+            def fake_openpty():
+                opened.append((1001, 1002))
+                return 1001, 1002
+
+            def fake_close(fd):
+                closed.append(fd)
+
+            def fake_popen(*args, **kwargs):
+                raise OSError(errno.ENOMEM, "fork failed")
+
+            os.openpty, os.close, subprocess.Popen, b.shutil.which = fake_openpty, fake_close, fake_popen, lambda _: "/bin/luna-send"
+            with self.assertRaises(OSError):
+                a(threading.Event())
+        finally:
+            os.openpty, os.close, subprocess.Popen, b.shutil.which = orig_openpty, orig_close, orig_popen, orig_which
+        self.assertEqual(sorted(closed), [1001, 1002], "both slave and master fds must be closed on Popen failure")
+
+    def test_cli_rejects_nan_inf_and_negative_floats(self):
+        for argv in (["--scale", "nan", "--print-config"], ["--scale", "inf", "--print-config"],
+                     ["--hold", "-0.1", "--print-config"], ["--tap-grace", "nan", "--print-config"],
+                     ["--query-delay", "-1", "--print-config"], ["--key-window", "inf", "--print-config"],
+                     ["--exit-after", "-2", "--print-config"], ["--replay-speed", "-1", "--print-config"]):
+            r = subprocess.run([sys.executable, BRIDGE] + argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+            self.assertEqual(r.returncode, 2, "expected exit 2 for %r" % (argv,))
+
+    def test_pidlock_prevents_duplicate_instances(self):
+        with tempfile.TemporaryDirectory() as d:
+            pidfile = os.path.join(d, "bridge.pid")
+            fd1 = b.acquire_pidlock(pidfile)
+            self.assertIsNotNone(fd1)
+            try:
+                self.assertIsNone(b.acquire_pidlock(pidfile), "second non-blocking lock acquisition must fail")
+            finally:
+                os.close(fd1)
+            fd2 = b.acquire_pidlock(pidfile)
+            self.assertIsNotNone(fd2, "lock must be acquirable again after release")
+            os.close(fd2)
+
+    def test_key_state_autorepeat_extends_hold_without_shifting_down_at(self):
+        now = [100.0]
+        ks = b.KeyState(clock=lambda: now[0])
+        ks.devices = 1
+        rec = Sink.Rec()
+        w = b.InputWatcher(rec, ks)
+        ev = lambda code, val: b.INPUT_EVENT.pack(0, 0, b.EV_KEY, code, val)  # noqa: E731
+        w.events(ev(b.KEY_VOLUMEUP, 1))
+        now[0] = 110.0
+        w.events(ev(b.KEY_VOLUMEUP, 2))                      # autorepeat refreshes seen_at
+        now[0] = 120.0                                       # 20s after press, 10s after last autorepeat
+        held, down_at, _ = ks.snapshot()
+        self.assertTrue(held, "active autorepeat must keep long hold alive")
+        self.assertEqual(down_at, 100.0, "down_at must remain initial key-down timestamp")
+        now[0] = 110.0 + b.KEY_HOLD_MAX + 1.0                # >15s after last autorepeat
+        self.assertFalse(ks.snapshot()[0], "stuck hold must expire 15s after last activity")
+
+    def test_arc_reentry_triggers_cec_baseline_query(self):
+        r, w = os.pipe()
+        sent = []
+
+        def fake_ioctl(fd, req, buf, *a):
+            if req == b.CEC_RECEIVE:
+                raise OSError(errno.EAGAIN, "empty")
+            if req == b.CEC_TRANSMIT:
+                msg = b.CEC_MSG.unpack(bytes(buf))
+                sent.append(msg[6][:msg[2]])
+                return 0
+            raise AssertionError(hex(req))
+
+        hub, out, clock = make_hub(query_delay=0.05)
+        bus = b.CecBus(hub.cfg, hub, b.KeyState())
+        orig, b.fcntl.ioctl = b.fcntl.ioctl, fake_ioctl
+        stop = threading.Event()
+        th = threading.Thread(target=bus.loop, args=(stop, r, 99))
+        th.daemon = True
+        try:
+            th.start()
+            time.sleep(0.1)
+            self.assertEqual(sent, [b.FRAME_GIVE_AUDIO], "startup baseline query")
+            hub.set_output("tv_speaker")
+            hub.set_output("external_arc")                   # returning to ARC schedules a fresh 05:71
+            deadline = time.monotonic() + 2.5
+            while len(sent) < 2 and time.monotonic() < deadline:
+                time.sleep(0.05)
+        finally:
+            stop.set()
+            th.join(2)
+            b.fcntl.ioctl = orig
+            os.close(r)
+            os.close(w)
+        self.assertEqual(sent, [b.FRAME_GIVE_AUDIO, b.FRAME_GIVE_AUDIO],
+                         "returning to ARC must re-query 05:71 for a fresh baseline")
+
+    def test_luna_rejected_handles_multiline_whitespace(self):
+        self.assertTrue(b.luna_rejected('{\n\t"returnValue" :\n\tfalse,\n\t"errorText": "no"\n}'))
+        self.assertFalse(b.luna_rejected('{"returnValue": true}'))
+
+    def test_eim_wake_not_lost_during_step(self):
+        hub, out, clock = make_hub(arc_source="eim")
+        calls = []
+
+        def slow_query():
+            calls.append(len(calls) + 1)
+            if len(calls) == 1:
+                hub.on_key("up", "remote")                   # key arrives while step() is executing
+            return '{"Volume":%d}' % (19 + len(calls))
+
+        e = b.EimPoller(hub, hub.cfg, None, query=slow_query, clock=clock)
+        stop = threading.Event()
+        t0 = time.monotonic()
+        th = threading.Thread(target=e, args=(stop,))
+        th.daemon = True
+        try:
+            th.start()
+            deadline = time.monotonic() + 1.0
+            while len(calls) < 2 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            elapsed = time.monotonic() - t0
+        finally:
+            stop.set()
+            e.wake.set()
+            th.join(2)
+        self.assertGreaterEqual(len(calls), 2, "key press during step() must wake immediately")
+        self.assertLess(elapsed, 0.5, "second query must not sleep full EIM_IDLE")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
