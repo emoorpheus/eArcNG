@@ -10,8 +10,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/emoorpheus/eArcNG/releases/latest"><img src="https://img.shields.io/badge/release-v1.2.0-0EA5E9.svg?style=flat-square" alt="Latest Release" /></a>
-  <img src="https://img.shields.io/badge/webOS-%E2%89%A410.x%20QML%20%7C%20Overlay-brightgreen.svg?style=flat-square" alt="Supported webOS" />
+  <a href="https://github.com/emoorpheus/eArcNG/releases/latest"><img src="https://img.shields.io/github/v/release/emoorpheus/eArcNG?style=flat-square&color=0EA5E9" alt="Latest Release" /></a>
+  <img src="https://img.shields.io/badge/webOS-10.x%20tested%20%7C%2011.x%20untested-brightgreen.svg?style=flat-square" alt="Supported webOS" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square" alt="License" /></a>
   <img src="https://img.shields.io/badge/lang-English%20%7C%20%D0%A0%D1%83%D1%81%D1%81%D0%BA%D0%B8%D0%B9-orange.svg?style=flat-square" alt="Languages" />
 </p>
@@ -22,7 +22,35 @@
 
 ---
 
-## 🌟 Overview
+## Contents
+
+- [Overview](#overview)
+- [Features](#features)
+- [Why Native Is Faster and More Accurate](#why-native-is-faster-and-more-accurate)
+- [How `ui native` Works](#how-ui-native-works)
+- [Architecture](#architecture)
+- [TV Power-On & Autostart](#tv-power-on--autostart)
+- [Repository layout](#repository-layout)
+- [Requirements](#requirements)
+- [Step 0. Check the TV (changes nothing)](#step-0-check-the-tv-changes-nothing)
+- [Step 1. Dry Run (installs nothing)](#step-1-dry-run-installs-nothing)
+- [Step 2. Scale Calibration](#step-2-scale-calibration)
+- [Step 3. Install (overlay)](#step-3-install-overlay)
+- [Install from Homebrew Channel (1.1.0)](#install-from-homebrew-channel-110)
+- [Step 4. System Indicator (`ui native`, webOS ≤ 10.x)](#step-4-system-indicator-ui-native-webos--10x)
+- [Step 5. Overlay Settings](#step-5-overlay-settings)
+- [Settings Screen](#settings-screen)
+- [Language](#language)
+- [Troubleshooting](#troubleshooting)
+- [Report a Problem](#report-a-problem)
+- [Uninstall](#uninstall)
+- [Tests (no TV needed)](#tests-no-tv-needed)
+- [Limitations](#limitations)
+- [Credits & License](#credits--license)
+
+---
+
+## Overview
 
 eArcNG (NG: Next-Gen) combines two MIT-licensed projects:
 
@@ -46,9 +74,19 @@ Sony HT-A8000 (eARC, logical address 5, reports volume 0…100 1:1). Both modes:
 changes made from the Sony app are shown too; in `ui native` the system indicator shows the real number and bar
 right on key press, with native timings.
 
+### Compatibility
+
+| Firmware | `ui native` | `ui overlay` | Status |
+|---|---|---|---|
+| webOS 10.x with QML compositor (webOS 25 = 10.3.0) | Yes | Yes | **Verified** on LG OLED65M59LA (10.3.0) with Sony HT-A8000; other 10.x TVs untested (trk501 reports 10.3.1 and 10.3.2 working) |
+| Older webOS with QML | Expected: the patch is verified before mounting, `check` tells | Expected | Untested |
+| webOS 11.x (Flutter, no QML) | Not applicable | Expected | Untested |
+
+Details and per-release checks: [Limitations](#limitations), [docs/verification-log.md](docs/verification-log.md).
+
 ---
 
-## ✨ Features
+## Features
 
 * **`ui native`**: the real number in the system indicator (trk501's method, own code). No second window, no
   app-launch delay: the indicator appears immediately on key press and hides as usual.
@@ -100,7 +138,7 @@ right on key press, with native timings.
 
 ---
 
-## ⚡ Why Native Is Faster and More Accurate
+## Why Native Is Faster and More Accurate
 
 Measured from overlay-mode telemetry on this TV (`tests/fixtures/overlay-telemetry-m59la.log`):
 
@@ -115,7 +153,7 @@ updates when the soundbar reply arrives (~0.25 s after the press); until then th
 
 ---
 
-## 🧩 How `ui native` Works
+## How `ui native` Works
 
 ```
  Remote ─ Vol± ─► TV: counter +1 (cause volumeUp) ──► system indicator appears (patch: does NOT take this number)
@@ -163,7 +201,7 @@ screen / launcher (idle for 10 s) or enter standby. If a foreground app/HDMI inp
 
 ---
 
-## ⚙️ Architecture
+## Architecture
 
 ```
  LG remote ── Vol± ──► LG CEC stack ── 05:44:41/42/43 ──►  Sony HT-A8000 (logical address 5)
@@ -193,7 +231,7 @@ interfere. 0.6 s after a series of presses the bridge sends `05:71` <Give Audio 
 
 ---
 
-## 🔌 TV Power-On & Autostart
+## TV Power-On & Autostart
 
 eArcNG runs its background daemon automatically on rooted LG webOS TVs; behavior differs between warm wake and
 cold boot:
@@ -223,7 +261,7 @@ cold boot:
 
 ---
 
-## 📂 Contents
+## Repository layout
 
 ```
 backend/cec_volume_bridge.py   backend (Python 3.6+, stdlib only); --probe, --print-config, --replay
@@ -238,13 +276,14 @@ tools/earcng.sh                from a PC over SSH (Bash 3.2+, i.e. macOS's stock
 tools/make-release.py          release files: IPK, Homebrew Channel manifest, zip, SHA256SUMS (maintainer)
 repo.json                      Homebrew Channel repository (points to the manifest of the latest release)
 docs/hb-description.html       Homebrew Channel package page: description (EN + RU) and pictures
+docs/testing.md, docs/verification-log.md   test suites; per-release checks on a real TV
 tests/                         tests without a TV (run-all.sh), TV telemetry, QML fixtures, luna-send stub, previews
 .github/ISSUE_TEMPLATE/        issue form for compatibility reports (the output of `report`)
 ```
 
 ---
 
-## 📋 Requirements
+## Requirements
 
 * A rooted TV (webOS Homebrew Channel, root SSH access).
 * `python3` on the TV, SIMPLINK (HDMI-CEC) enabled, sound output via HDMI eARC/ARC.
@@ -254,7 +293,7 @@ Nikolay1243's eARC Volume Overlay is not needed: `install` puts eArcNG's own app
 
 ---
 
-## 🔍 Step 0. Check the TV (changes nothing)
+## Step 0. Check the TV (changes nothing)
 
 In the examples, replace `root@TV` with `root@<TV-IP>`. If your SSH key for the TV is not the default one,
 set it once: `export SSH_KEY=~/.ssh/id_rsa_webos`.
@@ -282,7 +321,7 @@ The last line is a trial QML patch on copies in a temporary directory (nothing i
 
 ---
 
-## 🧪 Step 1. Dry Run (installs nothing)
+## Step 1. Dry Run (installs nothing)
 
 ```bash
 ./tools/earcng.sh root@TV try 2>&1 | tee try.log
@@ -294,7 +333,7 @@ the overlay; instead it prints `PUBLISH {...}` and `dry-run: would send 05:45`. 
 
 ---
 
-## 📏 Step 2. Scale Calibration
+## Step 2. Scale Calibration
 
 The bridge shows `round(raw*scale) + offset + offset file`, clamped to `0..max`. The byte after `7A`: bit7 =
 mute, bits 0-6 = volume (`RX507A16` = 22, `RX507A96` = 22 muted, `7F` = unknown). The HT-A8000 reports 0…100
@@ -303,7 +342,7 @@ In `ui native` the same value goes into the TV counter.
 
 ---
 
-## 🚀 Step 3. Install (overlay)
+## Step 3. Install (overlay)
 
 ```bash
 ./tools/earcng.sh root@TV install
@@ -330,7 +369,7 @@ Re-running `install` updates the files and the app; `args` and the `ui` mode are
 ---
 
 <a id="install-from-homebrew-channel-110"></a>
-## 📦 Install from Homebrew Channel (1.1.0)
+## Install from Homebrew Channel (1.1.0)
 
 The way without a PC. Checked on one TV (OLED65M59LA, webOS 10.3.0, Homebrew Channel 0.7.3) with a test
 repository on the local network: the list with the icon, the details page, INSTALL, **Install** on the settings
@@ -340,7 +379,7 @@ package page with the description; updating from 1.1.0 to 1.1.1 (UPDATE, then **
 and a fresh install (INSTALL, then **Install**: the bridge started within a second) worked, checked on the TV.
 
 1. Homebrew Channel → Settings → add the repository
-   `https://raw.githubusercontent.com/emoorpheus/earcng/main/repo.json` (the extra repositories field).
+   `https://raw.githubusercontent.com/emoorpheus/eArcNG/main/repo.json` (the extra repositories field).
 2. Install **eArcNG** from the Homebrew Channel list (it needs root: Root status in Homebrew Channel must be ok).
 3. Open **eArcNG** from the app list. The settings screen shows "Not installed" and the **Install** button: the
    app package carries the backend (`backend/` in the app folder). **Install** runs
@@ -362,7 +401,7 @@ Both ways put the same app on the TV (same id and package layout, the backend in
 
 ---
 
-## 🖥️ Step 4. System Indicator (`ui native`, webOS ≤ 10.x)
+## Step 4. System Indicator (`ui native`, webOS ≤ 10.x)
 
 ```bash
 ./tools/earcng.sh root@TV ui          # current mode + trial patch
@@ -380,7 +419,7 @@ the [settings screen](#settings-screen).
 
 ---
 
-## 🎨 Step 5. Overlay Settings
+## Step 5. Overlay Settings
 
 ```bash
 ./tools/earcng.sh root@TV args --variant pill        # validate, save, restart
@@ -430,7 +469,7 @@ luna-send -n 1 luna://com.webos.applicationManager/launch \
 ---
 
 <a id="settings-screen"></a>
-## 🎛️ Settings Screen
+## Settings Screen
 
 Open **eArcNG** from the app list. Pure black background (unlit OLED pixels), thin lines, no bright
 fills.
@@ -469,7 +508,7 @@ fills.
 ---
 
 <a id="language"></a>
-## 🌍 Language
+## Language
 
 The settings screen (open **eArcNG** from the app list) follows the TV menu language:
 
@@ -484,7 +523,7 @@ changing the TV language just open the app again. Error details from the TV stay
 
 ---
 
-## 🔧 Troubleshooting
+## Troubleshooting
 
 ```bash
 ./tools/earcng.sh root@TV status     # state, python3, /dev/cec*, args, ui, qml, log tail, last error
@@ -514,7 +553,7 @@ changing the TV language just open the app again. Error details from the TV stay
 ---
 
 <a id="report-a-problem"></a>
-## 🐛 Report a Problem
+## Report a Problem
 
 Whether it works or not on your TV, a report helps (other TVs, soundbars and firmware are not tested yet):
 
@@ -525,12 +564,12 @@ Whether it works or not on your TV, a report helps (other TVs, soundbars and fir
 It collects the TV model and firmware (`getSystemInfo`), the installed version, `check` (python3, CEC probe, QML
 trial patch), `status` and the log, saves it to `earcng-report.txt` (`REPORT_FILE=…` to change), copies it
 to the clipboard on macOS and prints the link to the issue form
-([new report](https://github.com/emoorpheus/earcng/issues/new?template=report.yml)). The TV address is not
+([new report](https://github.com/emoorpheus/eArcNG/issues/new?template=report.yml)). The TV address is not
 included; read the text before posting. Nothing on the TV is changed.
 
 ---
 
-## 🗑️ Uninstall
+## Uninstall
 
 ```bash
 ./tools/earcng.sh root@TV uninstall   # removes the QML patch, the hook and the eArcNG app
@@ -540,57 +579,17 @@ If eARC Volume Overlay is still installed, `uninstall` turns its hook 91 (`watch
 
 ---
 
-## ✅ Tests (no TV needed)
+## Tests (no TV needed)
 
 ```bash
 BUSYBOX=/path/to/busybox BASH32=/path/to/bash-3.2 tests/run-all.sh
-NODE_PATH=/path/to/node_modules node tests/render-preview.cjs   # optional: PNG previews (playwright + chromium)
 ```
 
-`BUSYBOX` must not prefer its own applets over `PATH` (the tests stub `mount`/`umount`): use a static binary from
-[busybox.net](https://busybox.net/downloads/binaries/1.35.0-x86_64-linux-musl/busybox); Debian/Ubuntu `busybox-static`
-is built with `FEATURE_PREFER_APPLETS` and is rejected by `tests/test_shell.sh`.
-
-* `tests/test_bridge.py`: ioctl ABI, frame parsing, Hub, scale/offset, strict flags, `--probe` on a fake ioctl,
-  tap guard on a fake `/dev/cec`, evdev, PTY `luna-send` subscription, latest-wins, inotify; native: `setVolume`
-  rules, TV/soundbar mute, TV state, feedback and rejection guards; **replay of real OLED65M59LA telemetry**
-  (in native every change reaches the TV and only real values do; the overlay opens at key press and hides
-  1500 ms after it).
-* `tests/test_shell.sh` (BusyBox ash): trk501 gate, install with the app through a fake `appInstallService`
-  (`tests/fixtures/luna-send`: installed, no output, refusal, hang), eARC Volume Overlay installed next to it (its
-  hook and `watcher.js` turned off, back on after `uninstall`), hook, live log → PUBLISH, `args`,
-  disable/enable/restart, SIGTERM, uninstall; `native-osd.sh` on synthetic QML: replacement output matches
-  trk501's commands byte for byte, rollback on `surface-manager` failure, `no-native`, changed firmware, no QML
-  (Flutter), foreign bind mount, background patching by the hook, `ui native` end-to-end (dry-run, fake
-  `getVolume`: TV counter 17 → 20 → 21 on key press, the overlay is not launched); `switch` from the settings
-  screen: `switching` while it runs in the background, no parallel run, `switch error:` reasons, `qml:` line,
-  `ui native` while disabled only saves, the settings screen reopened after the switch (also after a failed one);
-  `uninstall` removes the app.
-* `tests/test_installer.sh`: `check` (with the QML trial patch), `install` with `FORCE`, `args`, `ui`, `try`,
-  `report` (file = output, model, versions, status, log, no TV address, clipboard), `uninstall` through an ssh
-  stub, including under bash 3.2.57.
-* `tests/test_ipk.py`: the package from `backend/ipk.py`: `ar` members, `control`, paths and modes in
-  `data.tar.gz`, `packageinfo.json`, the same bytes on every build, hidden files skipped, `same`, `backend/` inside.
-* `tests/test_release.py`: `tools/make-release.py` in a temporary git repository: the IPK and the zip come from
-  the tag, the manifest (hash, size, URLs), `SHA256SUMS`, refusals (versions, tag, CHANGELOG, release notes),
-  a test repository (`--base-url`); `repo.json` matches; the package page (`docs/hb-description.html`) starts
-  with `<p>`, its pictures are files in the repository.
-* EIM and Homebrew Channel (1.1.0): `tests/test_bridge.py` (the `getArcVolume` reply, polling rates, `auto` / `cec`
-  / `eim`, mute, the same value after a key press, `Unavailable`, `--probe`, the log not repeating `launch
-  rejected`), `tests/test_shell.sh` (the app package alone: `status` offers Install / Update, `activate`, a
-  disabled bridge stays disabled, no `cmp` on the TV, refusals), `tests/test-overlay.cjs` (Install / Update
-  buttons and commands, the hints for Homebrew Channel errors in EN/RU).
-* `tests/test-overlay.cjs`: overlay lifecycle (accept/drop, positions, 1500/150 timings, `kt`, keepalive,
-  window close); settings screen: status and button for every `status` reply, busy state, late replies, remote
-  navigation, the version at the bottom = the bridge version; indicator choice: when it is shown, confirmation,
-  `switch` command, polling while switching, errors, the "Done" line after reopening; language: 29 locales, source
-  order, `settingsservice` reply/refusal; the app: `appinfo.json`, icons 130/256 px, the same app id everywhere.
-
-CI (`.github/workflows/tests.yml`) runs `tests/run-all.sh` with `REQUIRE_ALL=1` (a skipped suite counts as a failure).
+Suites, BusyBox requirements and what each test covers: [docs/testing.md](docs/testing.md). CI (`.github/workflows/tests.yml`) runs the same script with `REQUIRE_ALL=1`.
 
 ---
 
-## ⚠️ Limitations
+## Limitations
 
 * `ui native` has been tested on one TV (OLED65M59LA, 10.3.0). trk501's replacements target webOS ≤ 10.x with QML
   (trk501 reports it working on 10.3.1/10.3.2); `check` (the `native OSD:` line) tells whether they fit other
@@ -603,33 +602,12 @@ CI (`.github/workflows/tests.yml`) runs `tests/run-all.sh` with `REQUIRE_ALL=1` 
   were not checked against the firmware.
 * Language detection has been checked on one TV (OLED65M59LA, 10.3.0: Russian and English menu language); other
   TVs not yet. If detection fails, the screen is in English.
-* 1.1.0 has been checked on one TV (OLED65M59LA, 10.3.0, Homebrew Channel 0.7.3) over SSH, without a remote: the
-  EIM source (`eim`, and `auto` without the CEC device: the value 0.18–0.4 s after a step; in a fast series values
-  in between may be skipped, the last one is right), installing from Homebrew Channel with a test repository,
-  Install / Update on the settings screen. Not yet: `auto` when the bus works but the soundbar is silent.
-* 1.1.1 (documentation): with the address from `main` Homebrew Channel 0.7.3 showed eArcNG in the list and the
-  package page with the description and the three pictures; after two restarts of the TV the hook started 1.1.0
-  (36–39 s after boot, the native indicator patch active). After the release, updating from this address: UPDATE
-  1.1.0 → 1.1.1 in Homebrew Channel, then Update on the settings screen (the bridge 1.1.1 started 1.2 s after the
-  old one stopped, the native indicator patch stayed active, the TV did not restart).
-* 1.1.2 (documentation), on the same TV with the soundbar on eARC: a fresh install from the `main` address
-  (INSTALL, then **Install**: the bridge started within a second with the overlay, the default; **System** on the
-  settings screen switched to the system indicator); the trk501 hint on **Install** (with a stand-in process that
-  has trk501's command line, not trk501 itself; nothing was installed); mute with `eim` (the mute came from the TV
-  13–21 ms after the key, the TV value was not touched, the LG mute icon was shown; while the TV screen saver is
-  on, the first press only wakes the screen); standby (the power key → Active Standby, the bridge kept running;
-  after Wake-on-LAN over Wi-Fi the system indicator showed the right values). The other Homebrew Channel error
-  hints have not been seen on a TV. After the release: UPDATE 1.1.1 → 1.1.2, then Update on the settings screen
-  (the bridge 1.1.2 started 0.7 s after the old one stopped, the patch stayed active). Not yet: `auto` when the
-  bus works but the soundbar is silent (it needs a soundbar that does not answer), webOS 11, other TVs.
-* The eArcNG app (install with `appInstallService`, the icon in the app list, `uninstall` and a fresh install),
-  the settings screen and the indicator choice on it (switching both ways,
-  confirmation, cancel, the screen reopening with the result) have been checked on one TV (OLED65M59LA, 10.3.0, with
-  the Hearth launcher: the reopened screen stays on top); other TVs and launchers not yet.
+
+Per-release checks on a real TV (what was verified, when, on which firmware): [docs/verification-log.md](docs/verification-log.md).
 
 ---
 
-## 📜 Credits & License
+## Credits & License
 
 eArcNG by [emoorpheus](https://github.com/emoorpheus). Built on:
 

@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# earcng.sh - eArcNG: установка и управление на rooted LG webOS TV по SSH (на ПК: Linux / macOS / WSL).
+# earcng.sh - eArcNG: install and manage on a rooted LG webOS TV over SSH (on the PC: Linux / macOS / WSL).
 #   ./tools/earcng.sh root@<TV-IP> [check|try|install|status|log|monitor|args|ui|restart|report|uninstall] [FLAGS...]
-#   ./tools/earcng.sh root@<TV-IP> report                              # отчёт для issue на GitHub (без IP)
-#   SSH_KEY=~/.ssh/id_rsa_webos ./tools/earcng.sh root@<TV-IP> try     # dry-run без установки
-#   ./tools/earcng.sh root@<TV-IP> ui native                           # число в СИСТЕМНОМ индикаторе (webOS <= 10)
-#   ./tools/earcng.sh root@<TV-IP> ui overlay                          # назад к оверлею
-#   ./tools/earcng.sh root@<TV-IP> args --visible-ms 1500              # проверить, сохранить, перезапустить
+#   ./tools/earcng.sh root@<TV-IP> report                              # report for a GitHub issue (no IP)
+#   SSH_KEY=~/.ssh/id_rsa_webos ./tools/earcng.sh root@<TV-IP> try     # dry run, nothing is installed
+#   ./tools/earcng.sh root@<TV-IP> ui native                           # number in the SYSTEM indicator (webOS <= 10)
+#   ./tools/earcng.sh root@<TV-IP> ui overlay                          # back to the overlay
+#   ./tools/earcng.sh root@<TV-IP> args --visible-ms 1500              # validate, save, restart
 set -Eeuo pipefail
 IFS=$'\n\t'
 
