@@ -102,7 +102,8 @@ assert.equal(el.osd.style.props['--level'], '0.5');
 assert.equal(el.osd.attrs['data-variant'], 'ring');
 assert.equal(el.osd.attrs['data-pos'], 'bottom-center');
 relaunch({ src: 'cec', sid: 'b', seq: 6, volume: 30, pos: 'center;evil' });
-assert.equal(el.osd.attrs['data-pos'], 'bottom-center', 'неизвестная позиция игнорируется');
+assert.equal(el.osd.attrs['data-pos'], 'center-right', 'неизвестная позиция сбрасывается на center-right');
+assert.equal(el.osd.attrs['data-variant'], 'badge', 'неуказанный вариант сбрасывается на badge');
 relaunch({ src: 'cec', sid: 'p', seq: 1, volume: 31, pos: 'center-right' });
 assert.equal(el.osd.attrs['data-pos'], 'center-right', 'center-right (у правой кромки, по центру)');
 relaunch({ src: 'cec', sid: 'p', seq: 2, volume: 32, pos: 'center-center' });
@@ -357,9 +358,11 @@ function setup(opts) {
   }
   if (opts.webos !== undefined) w.webOSSystem = opts.webos;
   if (opts.nav !== undefined) w.navigator = opts.nav;
+  if (opts.location !== undefined) w.location = opts.location;
   if (opts.bridge) {
-    w.PalmServiceBridge = function () { this.calls = []; lg.bridges.push(this); };
+    w.PalmServiceBridge = function () { this.calls = []; this.cancelled = 0; lg.bridges.push(this); };
     w.PalmServiceBridge.prototype.call = function (uri, payload) { this.calls.push([uri, JSON.parse(payload)]); };
+    w.PalmServiceBridge.prototype.cancel = function () { this.cancelled++; };
   }
   w.window = w;
   doc.documentElement.lang = 'en';
@@ -401,10 +404,10 @@ const statuses = [   // [ответ, статус en, кольцо, режим �
   ['stopped\nui: overlay\n' + ERR, 'Stopped', 'error', '', 'Traceback (most recent call last): OSError: [Errno 19] No such device', 'Enable', 'Остановлен', 'Traceback (most recent call last): OSError: [Errno 19] No such device'],
   ['stopped\nui: overlay\n', 'Stopped', 'error', '', '', 'Enable', 'Остановлен', ''],
   ['disabled\nui: native (QML patch active)\n', 'Disabled', 'off', '', '', 'Enable', 'Отключён', ''],
-  ['missing\n', 'Not installed', 'error', '', 'Install from a PC: tools/earcng.sh', 'Enable', 'Не установлен', 'Установите с ПК: tools/earcng.sh'],
-  ['weird\nui: overlay\n', 'Unknown', 'error', '', 'weird', 'Enable', 'Неизвестно', 'weird'],
-  ['constructor\n', 'Unknown', 'error', '', 'constructor', 'Enable', 'Неизвестно', 'constructor'],
-  ['', 'Unknown', 'error', '', '', 'Enable', 'Неизвестно', ''],
+  ['missing\n', 'Not installed', 'error', '', 'Install from a PC: tools/earcng.sh', 'Retry', 'Не установлен', 'Установите с ПК: tools/earcng.sh'],
+  ['weird\nui: overlay\n', 'Unknown', 'error', '', 'weird', 'Retry', 'Неизвестно', 'weird'],
+  ['constructor\n', 'Unknown', 'error', '', 'constructor', 'Retry', 'Неизвестно', 'constructor'],
+  ['', 'Unknown', 'error', '', '', 'Retry', 'Неизвестно', ''],
 ];
 for (const [out, text, kind, ui, details, toggle, textRu, detailsRu] of statuses) {
   setup({ palm: 'en-US', out });
@@ -436,8 +439,8 @@ assert.equal(el.status.textContent, 'Error');
 assert.equal(el.hero.attrs['data-state'], 'error');
 assert.equal(el.details.textContent, 'Homebrew Channel refused root access: check Root status in Homebrew Channel settings — '
   + 'hbchannel: permission denied', 'подсказка + текст ошибки сервиса как есть');
-assert.equal(el.toggle.textContent, 'Enable');
-el.toggle.onclick(); assert.equal(el.status.textContent, 'Enabling…');
+assert.equal(el.toggle.textContent, 'Retry');
+el.toggle.onclick(); assert.equal(el.status.textContent, 'Checking…');
 const calls = [];
 setup({ palm: 'en-US', exec: (cmd, cb) => { calls.push([cmd, cb]); } });
 el.test.onclick();
@@ -673,10 +676,10 @@ hcb(new Error('error: trk501 lg-soundbar-volume-osd is running - two indicators 
 assert.equal(el.status.textContent, 'Ошибка');
 assert.equal(el.details.textContent, 'Работает trk501 lg-soundbar-volume-osd — сначала отключите его (см. README) — error: trk501 ' +
   'lg-soundbar-volume-osd is running - two indicators would be shown. Disable it: touch /home/root/volume-osd/disable && reboot');
-assert.equal(el.toggle.textContent, 'Включить', 'после ошибки - обычная кнопка');
+assert.equal(el.toggle.textContent, 'Повторить', 'после ошибки - кнопка повтора');
 hreply = 'missing\n'; el.toggle.onclick();
-assert.match(hx.at(-1), /^if \[ -f \/home\/root\/cec-volume\/remote-setup\.sh \]; then sh \S+ enable; else S=; .*sh "\$S" status; else echo missing; fi; fi$/,
-  'без установленного бэкенда - не enable, а status (из пакета)');
+assert.match(hx.at(-1), /sh "\$S" status; else echo missing; fi$/,
+  'после ошибки «Повторить» заново запрашивает status');
 
 // обновление: пакет приложения несёт другой бэкенд
 hreply = UPD; setup({ palm: 'en-US', exec: hexec });
@@ -713,7 +716,7 @@ const updates = [   // [ответ, язык, «Обновить» видна, �
     'trk501 lg-soundbar-volume-osd is active - disable it first'],
   ['running\nui: overlay (system indicator disabled after a failed attempt)\nqml: yes\n' + UPD.split('\n')[5] + '\n', 'en-US', false, 'Disable',
     'The system indicator did not start — the overlay is shown'],
-  ['missing\nupdate: backend 1.1.1 in the app, installed 1.1.0\n', 'en-US', true, 'Enable', 'Install from a PC: tools/earcng.sh'],
+  ['missing\nupdate: backend 1.1.1 in the app, installed 1.1.0\n', 'en-US', true, 'Retry', 'Install from a PC: tools/earcng.sh'],
   ['running\nupdate: available\n', 'en-US', true, 'Disable', ''],
   ['switching\nui: overlay\n' + UPD.split('\n')[5] + '\n', 'en-US', true, 'Disable', 'The TV screen may go black for about 15 seconds, open apps will close'],
 ];
@@ -745,7 +748,7 @@ for (const [msg, en, ru] of errorCases) {
   assert.equal(el.status.textContent, 'Error', msg);
   assert.equal(el.hero.attrs['data-state'], 'error');
   assert.equal(el.details.textContent, en ? en + ' — ' + msg : msg, msg + ' (en)');
-  assert.equal(el.update.hidden, true); assert.equal(el.toggle.textContent, 'Enable');
+  assert.equal(el.update.hidden, true); assert.equal(el.toggle.textContent, 'Retry');
   if (ru !== null) {
     setup({ palm: 'ru-RU', exec: (cmd, cb) => cb(new Error(msg)) });
     assert.equal(el.details.textContent, ru ? ru + ' — ' + msg : msg, msg + ' (ru)');
@@ -853,7 +856,7 @@ assert.match(read('backend/cec_volume_bridge.py'), new RegExp('^DEFAULT_APP_ID =
 assert.match(read('backend/remote-setup.sh'), new RegExp('^APP_ID=\\$\\{APP_ID:-' + APP_ID.replace(/\./g, '\\.') + '\\}$', 'm'));
 assert.ok(read('tools/earcng.sh').includes('/' + APP_ID + '/appinfo.json'), 'preflight ищет eArcNG');
 
-// 14. кнопка «Тест» заблокирована во время действия (installing/switching/...), но доступна при checking
+// 15. кнопка «Тест» заблокирована во время действия (installing/switching/...), но доступна при checking
 {
   let holdCb = null;
   setup({ palm: 'ru-RU', exec: (cmd, cb) => { holdCb = cb; } });
@@ -868,7 +871,7 @@ assert.ok(read('tools/earcng.sh').includes('/' + APP_ID + '/appinfo.json'), 'pre
   assert.equal(el.test.attrs['aria-disabled'], 'false');
 }
 
-// 15. Audit regression tests: modes hidden on error/unknown, Test cancels checking, strict numeric validation, trimmed stderr
+// 16. Audit regression tests: modes hidden on error/unknown, Test cancels checking, strict numeric validation, trimmed stderr
 {
   // Error or unknown reply hides mode buttons and moves focus back to toggle
   let cb = null;
@@ -917,6 +920,521 @@ assert.ok(read('tools/earcng.sh').includes('/' + APP_ID + '/appinfo.json'), 'pre
   lbr.bridges[1].onservicecallback(JSON.stringify({ returnValue: false, stderrString: '  \n\t ', errorText: 'Denied method call "exec"' }));
   assert.match(el.details.textContent, /Denied method call "exec"/, 'whitespace-only stderrString must fall back to errorText');
   cancelTimers();
+}
+
+// 17. Phase 2 regression tests: F1-F15, Contract 1, Contract 3, strict ES5
+{
+  // ES5 static syntax check on app/overlay.js (strip comments, strings, and regex literals)
+  function stripJsNonCode(src) {
+    let out = '', i = 0, prev = '';
+    const rePrev = new Set(['', '(', '[', '{', ',', ';', ':', '=', '!', '?', '&', '|', '~', '^', '+', '-', '*', '%', '<', '>']);
+    const reKw = new Set(['return', 'typeof', 'void', 'delete', 'throw', 'case', 'in', 'instanceof', 'new', 'else', 'do']);
+    let prevWord = '';
+    while (i < src.length) {
+      const ch = src[i], nx = src[i + 1];
+      if (ch === '/' && nx === '/') {
+        while (i < src.length && src[i] !== '\n') i++;
+        continue;
+      }
+      if (ch === '/' && nx === '*') {
+        i += 2;
+        while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) i++;
+        i += 2;
+        out += ' ';
+        continue;
+      }
+      if (ch === '\'' || ch === '"') {
+        const q = ch;
+        i++;
+        while (i < src.length && src[i] !== q) {
+          if (src[i] === '\\') i++;
+          i++;
+        }
+        i++;
+        out += '""';
+        prev = '"';
+        prevWord = '';
+        continue;
+      }
+      if (ch === '/' && (rePrev.has(prev) || reKw.has(prevWord))) {
+        i++;
+        let inClass = false;
+        while (i < src.length) {
+          if (src[i] === '\\') { i += 2; continue; }
+          if (src[i] === '[') inClass = true;
+          else if (src[i] === ']') inClass = false;
+          else if (src[i] === '/' && !inClass) { i++; break; }
+          i++;
+        }
+        while (i < src.length && /[a-z]/i.test(src[i])) i++;
+        out += '/r/';
+        prev = 'r';
+        prevWord = '';
+        continue;
+      }
+      if (/[A-Za-z0-9_$]/.test(ch)) {
+        let w = '';
+        while (i < src.length && /[A-Za-z0-9_$]/.test(src[i])) { w += src[i]; i++; }
+        out += w;
+        prev = w[w.length - 1];
+        prevWord = w;
+        continue;
+      }
+      out += ch;
+      if (!/\s/.test(ch)) { prev = ch; prevWord = ''; }
+      i++;
+    }
+    return out;
+  }
+  const stripped = stripJsNonCode(code);
+  assert.doesNotMatch(stripped, /`/, 'ES5 check: no template literals');
+  assert.doesNotMatch(stripped, /=>/, 'ES5 check: no arrow functions');
+  assert.doesNotMatch(stripped, /\.\.\./, 'ES5 check: no spread/rest');
+  assert.doesNotMatch(stripped, /(?<![.$])\b(?:let|const|class)\b(?!\s*:)/, 'ES5 check: no let/const/class');
+  assert.doesNotMatch(stripped, /\bObject\.assign\b/, 'ES5 check: no Object.assign');
+  assert.doesNotMatch(stripped, /\.includes\s*\(/, 'ES5 check: no Array/String.prototype.includes');
+  assert.doesNotMatch(stripped, /\b(?:var|function\s*\w*\s*\()\s*[\[{]/, 'ES5 check: no destructuring');
+  assert.doesNotMatch(stripped, /function[^(]*\([^)]*=/, 'ES5 check: no default parameters');
+
+  // F1: watchFrames stops at appearMax when document.hidden stays true, cancels rAF on hide/cancelAll, no infinite extend
+  {
+    let nextRaf = 0;
+    const rafQ = new Map(), cancelledRafs = [];
+    function mkRaf(params) {
+      const lg = { close: 0, activate: 0 };
+      const w = Object.assign({}, win, {
+        close() { lg.close++; },
+        requestAnimationFrame(fn) { const id = ++nextRaf; rafQ.set(id, fn); return id; },
+        cancelAnimationFrame(id) { cancelledRafs.push(id); rafQ.delete(id); },
+        PalmSystem: Object.assign({}, win.PalmSystem, { launchParams: params, activate() { lg.activate++; } }),
+      });
+      w.window = w;
+      vm.runInNewContext(code, w);
+      const tick = () => { const list = [...rafQ.values()]; rafQ.clear(); list.forEach((fn) => fn(now)); };
+      return { lg, tick, relaunch: (p) => { w.PalmSystem.launchParams = p; return w.webOSRelaunch(); } };
+    }
+    doc.hidden = true;
+    rafQ.clear(); cancelledRafs.length = 0;
+    const f1a = mkRaf({ src: 'cec', sid: 'f1a', seq: 1, volume: 20 });
+    assert.equal(rafQ.size, 1, 'watchFrames schedules initial rAF');
+    advance(500); f1a.tick();
+    assert.equal(rafQ.size, 1, 'still before appearMax');
+    advance(1000); // t=1500: initial ttl reached; stalled() keeps it alive because hidden gap < appearMax
+    assert.ok(cls('show'), 'stalled keeps overlay alive before appearMax');
+    advance(1600); // t=3100: past appearMax
+    f1a.tick();
+    assert.equal(rafQ.size, 0, 'watchFrames must stop requesting frames after appearMax while hidden');
+    advance(200);
+    assert.ok(!cls('show'), 'overlay must hide once appearMax passes even with gapped hidden frames');
+    assert.equal(f1a.lg.close, 1);
+
+    // Gapped frame at t=2800 while document.hidden stays true must NOT extend hide deadline past appearMax (3000)
+    doc.hidden = true;
+    rafQ.clear(); cancelledRafs.length = 0;
+    const f1b = mkRaf({ src: 'cec', sid: 'f1b', seq: 1, volume: 21 });
+    advance(2800); f1b.tick(); // gap > frameGap while hidden; must NOT call armHide(1500) -> 4300
+    advance(100); // t=2900: stall ended (2900-2800 <= 120), hides immediately instead of extending to 4300
+    assert.ok(!cls('show'), 'gapped hidden frame must not extend hide deadline');
+    assert.equal(f1b.lg.close, 0);
+    advance(149);
+    assert.equal(f1b.lg.close, 0);
+    advance(1);
+    assert.equal(f1b.lg.close, 1);
+    doc.hidden = false;
+    cancelTimers();
+
+    // Entering setup cancels pending rAF
+    doc.hidden = true;
+    rafQ.clear(); cancelledRafs.length = 0;
+    const f1s = mkRaf({ src: 'cec', sid: 'f1s', seq: 1, volume: 21 });
+    f1s.relaunch({});
+    assert.ok(cancelledRafs.length >= 1, 'entering setup must cancel pending requestAnimationFrame');
+    assert.equal(rafQ.size, 0);
+    doc.hidden = false;
+    cancelTimers();
+
+    // Hide path cancels pending rAF when appearMax already elapsed without another frame
+    doc.hidden = true;
+    rafQ.clear(); cancelledRafs.length = 0;
+    mkRaf({ src: 'cec', sid: 'f1c', seq: 1, volume: 22 });
+    const pendingRafId = [...rafQ.keys()][0];
+    advance(3200);
+    assert.ok(cancelledRafs.includes(pendingRafId), 'armHide must cancel pending rAF on hide');
+    doc.hidden = false;
+    cancelTimers();
+  }
+
+  // F2: PalmServiceBridge exec & locale lifecycle, cancel on Back/Test/re-exec/show, null JSON, unguarded applyLang
+  {
+    const l1 = setup({ palm: 'en-US', exec: null, bridge: true });
+    assert.equal(l1.bridges.length, 2);
+    const localeBr = l1.bridges[0], execBr = l1.bridges[1];
+    assert.equal(localeBr.cancelled, 0);
+    assert.equal(execBr.cancelled, 0);
+    // Back closes setup and cancels both bridges and clears callbacks
+    assert.ok(key(461));
+    assert.equal(localeBr.cancelled, 1, 'Back must cancel locale bridge');
+    assert.equal(execBr.cancelled, 1, 'Back must cancel exec bridge');
+    assert.equal(localeBr.onservicecallback, null, 'locale onservicecallback cleared on cancel');
+    assert.equal(execBr.onservicecallback, null, 'exec onservicecallback cleared on cancel');
+    cancelTimers();
+
+    // New rootExec cancels previous exec bridge
+    const l2 = setup({ palm: 'en-US', exec: null, bridge: true });
+    l2.bridges[1].onservicecallback(JSON.stringify({ returnValue: true, stdoutString: QN }));
+    assert.equal(l2.bridges[1].cancelled, 1, 'exec bridge cancelled upon completion');
+    assert.equal(l2.bridges[1].onservicecallback, null, 'exec callback cleared upon completion');
+    el.toggle.onclick();
+    const secondExec = l2.bridges[2];
+    assert.equal(secondExec.cancelled, 0);
+    el.test.onclick();
+    assert.equal(secondExec.cancelled, 0, 'during disabling, Test is blocked and does not cancel exec');
+    secondExec.onservicecallback(JSON.stringify({ returnValue: true, stdoutString: 'disabled\n' }));
+    cancelTimers();
+
+    // Clicking Test during checking cancels both locale and exec bridges
+    const l3 = setup({ palm: 'en-US', exec: null, bridge: true });
+    el.test.onclick();
+    assert.equal(l3.bridges[0].cancelled, 1, 'Test cancels locale bridge');
+    assert.equal(l3.bridges[1].cancelled, 1, 'Test cancels exec bridge');
+    cancelTimers();
+
+    // JSON null / primitive reply from hbchannel must return badReply instead of throwing
+    for (const raw of ['null', '42', '"oops"', '[]']) {
+      const l4 = setup({ palm: 'en-US', exec: null, bridge: true });
+      l4.bridges[1].onservicecallback(raw);
+      assert.equal(el.status.textContent, 'Error', 'raw=' + raw);
+      assert.equal(el.details.textContent, 'Invalid service reply', 'raw=' + raw);
+      cancelTimers();
+    }
+
+    // Leaving hidden setup via non-preview overlay cancels locale/exec and stale locale reply does not mutate setup UI or steal focus
+    doc.hidden = false;
+    const l5 = setup({ palm: 'en-US', exec: null, bridge: true });
+    const oldLocaleCb = l5.bridges[0].onservicecallback;
+    const oldExec = l5.bridges[1];
+    doc.hidden = true;
+    l5.relaunch({ src: 'cec', sid: 'f2', seq: 1, volume: 33 });
+    assert.equal(doc.body.className, 'overlay-mode');
+    assert.equal(l5.bridges[0].cancelled, 1, 'non-preview overlay cancels locale bridge');
+    assert.equal(oldExec.cancelled, 1, 'non-preview overlay cancels exec bridge');
+    const prevActive = doc.activeElement;
+    if (typeof oldLocaleCb === 'function') {
+      oldLocaleCb(JSON.stringify({ settings: { localeInfo: { locales: { UI: 'ru-RU' } } } }));
+    }
+    assert.equal(doc.body.className, 'overlay-mode');
+    assert.equal(doc.activeElement, prevActive, 'stale locale reply must not steal focus in overlay mode');
+    doc.hidden = false;
+    cancelTimers();
+  }
+
+  // F3 / Contract 1: deferred QML patch waiting state (EN + RU, priority, 2-press System & Overlay)
+  {
+    const WAIT_LINE = 'ui: native (QML patch inactive, waiting for home screen or standby)';
+    const WAIT_UI_EN = 'system indicator · waiting for home screen or standby';
+    const WAIT_UI_RU = 'системный индикатор · ждёт главный экран или standby';
+    const WAIT_HINT_EN = 'The system indicator will activate on the home screen or in standby (press System twice to apply now)';
+    const WAIT_HINT_RU = 'Системный индикатор включится на главном экране или в standby (нажмите «Системный» дважды, чтобы применить сейчас)';
+    const QW = 'running\npython3: 3.10.4\n' + WAIT_LINE + '\nqml: yes\n';
+    const QW_UPD = QW + 'update: backend 1.2.2 in the app, installed 1.2.1 - Update on the settings screen\n';
+    const QW_FAIL = 'running\n' + WAIT_LINE + '\nui: native (failed attempt)\nqml: yes\n';
+    const QW_SW_ERR = QW + 'switch error: blocked\n';
+
+    setup({ palm: 'en-US', out: QW });
+    assert.equal(el.status.textContent, 'Running');
+    assert.equal(el.hero.attrs['data-state'], 'ok');
+    assert.equal(el.modes.hidden, false);
+    assert.equal(el.ui.textContent, WAIT_UI_EN, 'uiNativeWait must show even when mode buttons are visible');
+    assert.equal(el['ui-native'].attrs['aria-pressed'], 'true', 'uiNativeWait sets mode=native');
+    assert.equal(el['ui-overlay'].attrs['aria-pressed'], 'false');
+    assert.equal(el.details.textContent, WAIT_HINT_EN);
+
+    setup({ palm: 'ru-RU', out: QW });
+    assert.equal(el.ui.textContent, WAIT_UI_RU);
+    assert.equal(el.details.textContent, WAIT_HINT_RU);
+
+    // Priority: switch error > nativeFailed > nativeDeferred > updateHint
+    setup({ palm: 'en-US', out: QW_UPD });
+    assert.equal(el.details.textContent, WAIT_HINT_EN, 'nativeDeferred takes priority over updateHint');
+    setup({ palm: 'en-US', out: QW_FAIL });
+    assert.equal(el.details.textContent, 'The system indicator did not start — the overlay is shown', 'nativeFailed takes priority over nativeDeferred');
+    setup({ palm: 'en-US', out: QW_SW_ERR });
+    assert.equal(el.details.textContent, 'blocked', 'switch error takes priority over nativeDeferred');
+    setup({ palm: 'en-US', out: QW, params: { switched: 'native' } });
+    assert.equal(el.details.textContent, WAIT_HINT_EN, 'switched=native with waiting status shows nativeDeferred');
+
+    // Without qml: yes
+    setup({ palm: 'en-US', out: 'running\n' + WAIT_LINE + '\n' });
+    assert.equal(el.modes.hidden, true);
+    assert.equal(el.ui.textContent, WAIT_UI_EN);
+    assert.equal(el.details.textContent, WAIT_HINT_EN);
+
+    // Clicking System twice sends switch native; clicking Overlay twice sends switch overlay
+    const wcmds = [];
+    setup({ palm: 'en-US', exec: (cmd, cb) => { wcmds.push(cmd); cb(null, QW); } });
+    el['ui-native'].onclick();
+    assert.equal(wcmds.length, 1, 'first click on System while waiting asks for confirmation');
+    assert.equal(el.details.textContent, 'Press again: the TV interface restarts, open apps will close');
+    el['ui-native'].onclick();
+    assert.equal(wcmds.length, 2, 'second click on System while waiting executes switch native');
+    assert.match(wcmds[1], /remote-setup\.sh switch native;/);
+
+    const ocmds = [];
+    setup({ palm: 'en-US', exec: (cmd, cb) => { ocmds.push(cmd); cb(null, QW); } });
+    el['ui-overlay'].onclick();
+    assert.equal(ocmds.length, 1);
+    el['ui-overlay'].onclick();
+    assert.equal(ocmds.length, 2);
+    assert.match(ocmds[1], /remote-setup\.sh switch overlay;/);
+    cancelTimers();
+  }
+
+  // F4: Test demo edge cases (Back/Esc exits demo, hidden closes demo, non-preview show cancels demo/poll/exec)
+  {
+    const d1 = setup({ palm: 'en-US', out: QN });
+    el.test.onclick();
+    assert.equal(doc.body.className, 'overlay-mode');
+    assert.ok(key(461), 'Back during preview demo must be handled');
+    assert.equal(doc.body.className, 'setup-mode', 'Back during preview demo returns to setup');
+    assert.equal(d1.close, 0);
+    el.test.onclick();
+    assert.equal(doc.body.className, 'overlay-mode');
+    assert.ok(key(27), 'Esc during preview demo must be handled');
+    assert.equal(doc.body.className, 'setup-mode', 'Esc during preview demo returns to setup');
+    cancelTimers();
+
+    // visibilitychange hidden closes preview overlay, does NOT close non-preview overlay
+    const d2 = setup({ palm: 'en-US', out: QN });
+    el.test.onclick();
+    doc.hidden = true;
+    listeners.visibilitychange();
+    assert.equal(d2.close, 1, 'hidden during preview closes window');
+    doc.hidden = false;
+    const d3 = instance({ src: 'cec', sid: 'f4n', seq: 1, volume: 25 });
+    doc.hidden = true;
+    listeners.visibilitychange();
+    assert.equal(d3.lg.close, 0, 'hidden during non-preview overlay must NOT close window');
+    doc.hidden = false;
+    cancelTimers();
+
+    // demo(i) closes if document.hidden becomes true before next tick
+    const d4 = setup({ palm: 'en-US', out: QN });
+    el.test.onclick();
+    doc.hidden = true;
+    advance(260);
+    assert.equal(d4.close, 1, 'demo tick while hidden closes window');
+    doc.hidden = false;
+    cancelTimers();
+
+    // Non-preview show() during demo cancels demo timer and keeps overlay value
+    const d5 = setup({ palm: 'en-US', out: QN });
+    el.test.onclick();
+    assert.equal(el['osd-value'].textContent, '18');
+    doc.hidden = true;
+    d5.relaunch({ src: 'cec', sid: 'f4o', seq: 1, volume: 77 });
+    doc.hidden = false;
+    advance(1000);
+    assert.equal(el['osd-value'].textContent, '77', 'demo must not overwrite non-preview overlay');
+    cancelTimers();
+  }
+
+  // F5: keepalive relaunch omitting variant/pos resets to badge / center-right
+  {
+    const k = instance({ src: 'cec', sid: 'f5', seq: 1, volume: 30, variant: 'ring', pos: 'top-left', keep: 10000 });
+    assert.equal(el.osd.attrs['data-variant'], 'ring');
+    assert.equal(el.osd.attrs['data-pos'], 'top-left');
+    advance(1500 + 150);
+    assert.equal(k.lg.close, 0);
+    k.relaunch({ src: 'cec', sid: 'f5', seq: 2, volume: 31, keep: 10000 });
+    assert.equal(el.osd.attrs['data-variant'], 'badge', 'omitted variant resets to badge');
+    assert.equal(el.osd.attrs['data-pos'], 'center-right', 'omitted pos resets to center-right');
+    cancelTimers();
+  }
+
+  // F6: deduplicate webOSRelaunch for showSetup within 300ms
+  {
+    let scount = 0;
+    const d = setup({ palm: 'en-US', params: { switched: 'native' }, exec: (cmd, cb) => { scount++; cb(null, QN); } });
+    assert.equal(scount, 1);
+    d.relaunch({ switched: 'native' });
+    assert.equal(scount, 1, 'duplicate relaunch with same switched key within 300ms is ignored');
+    d.relaunch({ switched: 'overlay' });
+    assert.equal(scount, 2, 'different switched key runs immediately');
+    advance(300);
+    d.relaunch({ switched: 'overlay' });
+    assert.equal(scount, 3, 'same key after 300ms runs again');
+    doc.hidden = true;
+    listeners.visibilitychange();
+    doc.hidden = false;
+    d.relaunch({ switched: 'overlay' });
+    assert.equal(scount, 4, 'after hiding, lastSetup resets so next relaunch runs');
+    cancelTimers();
+  }
+
+  // F7 / Contract 3: NTP-safe monotonic timing via performance.now() and ka/kt contract
+  {
+    let perfNow = 1000, wallNow = 1.7e12;
+    const lg = { close: 0, activate: 0 };
+    const mTimers = new Map();
+    let mId = 0;
+    function mAdvance(ms) {
+      const target = perfNow + ms;
+      for (;;) {
+        let best = null;
+        for (const [id, t] of mTimers) if (t.due <= target && (!best || t.due < best[1].due)) best = [id, t];
+        if (!best) break;
+        mTimers.delete(best[0]);
+        const delta = best[1].due - perfNow;
+        perfNow = best[1].due;
+        wallNow += delta;
+        best[1].fn();
+      }
+      wallNow += target - perfNow;
+      perfNow = target;
+    }
+    const mw = Object.assign({}, win, {
+      Date: { now: () => wallNow },
+      performance: { now: () => perfNow },
+      setTimeout(fn, ms) { mTimers.set(++mId, { fn, due: perfNow + ms }); return mId; },
+      clearTimeout(id) { mTimers.delete(id); },
+      close() { lg.close++; },
+      PalmSystem: Object.assign({}, win.PalmSystem, {
+        launchParams: { src: 'cec', sid: 'f7', seq: 1, volume: 20 },
+        activate() { lg.activate++; },
+      }),
+    });
+    mw.window = mw;
+    doc.hidden = false;
+    vm.runInNewContext(code, mw);
+    mAdvance(1000);
+    wallNow -= 3600 * 1000; // simulate NTP jumping wall clock backwards by 1 hour
+    mw.PalmSystem.launchParams = { src: 'cec', sid: 'f7', seq: 2, volume: 21, ka: 300, kt: wallNow - 500 };
+    mw.webOSRelaunch();
+    mAdvance(1199);
+    assert.ok(cls('show'), 'ka=300 hides 1200ms after relaunch regardless of NTP jump');
+    mAdvance(1);
+    assert.ok(!cls('show'));
+    mAdvance(150);
+    assert.equal(lg.close, 1);
+
+    // Invalid ka falls back to kt
+    wallNow = 1.7e12;
+    lg.close = 0;
+    mw.PalmSystem.launchParams = { src: 'cec', sid: 'f7b', seq: 1, volume: 22 };
+    vm.runInNewContext(code, mw);
+    mAdvance(1000);
+    mw.PalmSystem.launchParams = { src: 'cec', sid: 'f7b', seq: 2, volume: 23, ka: -1, kt: wallNow - 250 };
+    mw.webOSRelaunch();
+    mAdvance(1249);
+    assert.ok(cls('show'), 'invalid ka falls back to valid kt');
+    mAdvance(1);
+    assert.ok(!cls('show'));
+    mTimers.clear();
+
+    // lastSetup deduplication uses performance.now() even when wall clock jumps backwards
+    let f7SetupCalls = 0;
+    mw.earcRootExec = (cmd, cb) => { f7SetupCalls++; cb(null, QN); };
+    mw.PalmSystem.launchParams = { switched: 'native' };
+    vm.runInNewContext(code, mw);
+    assert.equal(f7SetupCalls, 1);
+    wallNow -= 60000;
+    mAdvance(100);
+    mw.PalmSystem.launchParams = { switched: 'native' };
+    mw.webOSRelaunch();
+    assert.equal(f7SetupCalls, 1, 'lastSetup dedup uses monotonic clock despite wall-clock jump');
+    mAdvance(200);
+    mw.webOSRelaunch();
+    assert.equal(f7SetupCalls, 2, 'after 300ms monotonic, relaunch runs again');
+    delete mw.earcRootExec;
+    mTimers.clear();
+  }
+
+  // F8: Retry button on error/unknown/missing (without bundled), Enable on stopped
+  {
+    const cmds8 = [];
+    setup({ palm: 'en-US', exec: (cmd, cb) => { cmds8.push(cmd); cb(null, 'missing\n'); } });
+    assert.equal(el.toggle.textContent, 'Retry');
+    el.toggle.onclick();
+    assert.equal(cmds8.length, 2);
+    assert.match(cmds8[1], /sh "\$S" status; else echo missing; fi$/);
+
+    setup({ palm: 'ru-RU', out: 'missing\n' });
+    assert.equal(el.toggle.textContent, 'Повторить');
+
+    const cmdsStop = [];
+    setup({ palm: 'en-US', exec: (cmd, cb) => { cmdsStop.push(cmd); cb(null, 'stopped\nui: overlay\n'); } });
+    assert.equal(el.toggle.textContent, 'Enable', 'stopped keeps Enable button');
+    el.toggle.onclick();
+    assert.match(cmdsStop[1], /remote-setup\.sh enable;/);
+    cancelTimers();
+  }
+
+  // F9: location.pathname prefers matching allowlisted appBase; untrusted path ignored
+  {
+    const cmds9 = [];
+    setup({
+      palm: 'en-US',
+      location: { pathname: '/media/cryptofs/apps/usr/palm/applications/com.github.emoorpheus.earcng/index.html' },
+      exec: (cmd, cb) => { cmds9.push(cmd); cb(null, RUN_B); },
+    });
+    assert.match(cmds9[0], /for f in \/media\/cryptofs\/apps\/[^ ]+ \/media\/developer\/apps\/[^ ]+ /,
+      'cryptofs pathname must put cryptofs first');
+
+    const cmds9b = [];
+    setup({
+      palm: 'en-US',
+      location: { pathname: '/tmp/evil/com.github.emoorpheus.earcng/index.html' },
+      exec: (cmd, cb) => { cmds9b.push(cmd); cb(null, RUN_B); },
+    });
+    assert.match(cmds9b[0], /for f in \/media\/developer\/apps\/[^ ]+ \/media\/cryptofs\/apps\/[^ ]+ /,
+      'untrusted pathname must keep default developer-first order');
+    cancelTimers();
+  }
+
+  // F10: accept() rejects prototype src & invalid seq without poisoning last.seq; render() bounds max
+  {
+    const k10 = instance({ src: 'cec', sid: 'f10', seq: 5, volume: 40 });
+    for (const badSrc of ['toString', 'constructor', '__proto__']) {
+      k10.relaunch({ src: badSrc, sid: 'f10', seq: 99, volume: 11 });
+      assert.equal(el['osd-value'].textContent, '40', 'prototype src rejected: ' + badSrc);
+    }
+    for (const badSeq of [null, '', true, false, 'abc', NaN, Infinity]) {
+      k10.relaunch({ src: 'cec', sid: 'f10', seq: badSeq, volume: 12 });
+      assert.equal(el['osd-value'].textContent, '40', 'invalid seq rejected: ' + String(badSeq));
+    }
+    k10.relaunch({ src: 'cec', sid: 'f10', seq: 6, volume: 41 });
+    assert.equal(el['osd-value'].textContent, '41', 'valid seq after rejected seq still accepted');
+    for (const badMax of [true, Infinity, 0, -5, 1001]) {
+      k10.relaunch({ src: 'cec', sid: 'f10m' + String(badMax), seq: 1, volume: 50, max: badMax });
+      assert.equal(el.osd.style.props['--level'], '0.5', 'invalid max falls back to 100: ' + String(badMax));
+    }
+    cancelTimers();
+  }
+
+  // F11-F14: CSS invariants
+  {
+    const css = fs.readFileSync(path.join(ROOT, 'app', 'overlay.css'), 'utf8');
+    const noteMatch = /\.setup-note\s*\{([^}]*)\}/.exec(css);
+    assert.ok(noteMatch, '.setup-note rule exists');
+    assert.match(noteMatch[1], /max-height:\s*4\.8em/);
+    assert.match(noteMatch[1], /padding:\s*0\s+32px/);
+    assert.match(noteMatch[1], /-webkit-line-clamp:\s*3/);
+    assert.match(noteMatch[1], /overflow-wrap:\s*break-word/);
+
+    assert.ok(css.indexOf('.btn:not([aria-disabled="true"]):hover') >= 0, '.btn hover rule');
+    assert.ok(css.indexOf('.btn:not([aria-disabled="true"]):hover') < css.indexOf('.btn:focus'), '.btn hover before focus');
+    assert.ok(css.indexOf('.mode:not([aria-disabled="true"]):hover') >= 0, '.mode hover rule');
+    assert.ok(css.indexOf('.mode:not([aria-disabled="true"]):hover') < css.indexOf('.mode:focus'), '.mode hover before focus');
+    assert.match(css, /\.btn\[aria-disabled="true"\][^}]*cursor:\s*default/);
+    assert.match(css, /\.mode\[aria-disabled="true"\][^}]*cursor:\s*default/);
+
+    assert.doesNotMatch(css, /\.hero-arc\s*\{[^}]*transform-origin:\s*120px\s+120px/);
+    assert.match(css, /\.hero\[data-state="busy"\]\s+\.hero-ring\s*\{[^}]*animation:\s*hero-spin/);
+    assert.match(css, /@keyframes\s+hero-spin\s*\{\s*from\s*\{\s*transform:\s*rotate\(-90deg\);\s*\}\s*to\s*\{\s*transform:\s*rotate\(270deg\);\s*\}\s*\}/);
+    assert.ok(css.indexOf('.osd.is-muted .ring-fill') < css.indexOf('.osd.is-zero .ring-fill'), 'is-zero overrides is-muted on ring-fill');
+    assert.match(css, /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{\s*\.osd,\s*\.osd-fill,\s*\.osd-knob,\s*\.ring-fill\s*\{\s*transition:\s*none;\s*\}\s*\.osd\.is-bump\s+\.osd-value,\s*\.osd\.is-bump\s+\.osd-knob\s*\{\s*animation:\s*none;\s*\}\s*\}/);
+    assert.match(css, /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{\s*\.hero-ring,\s*\.hero-arc,\s*\.hero-wave\s*\{\s*animation:\s*none\s*!important;\s*transition:\s*none;\s*\}\s*\}/);
+  }
 }
 
 console.log('overlay lifecycle tests: ALL PASSED');

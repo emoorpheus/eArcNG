@@ -16,7 +16,7 @@ import sys
 import tarfile
 
 MAINTAINER = "emoorpheus <https://github.com/emoorpheus/earcng>"
-BACKEND_FILES = ("95-cec-volume-bridge", "cec_volume_bridge.py", "ipk.py", "native-osd.sh", "remote-setup.sh")
+BACKEND_FILES = ("48-cec-volume-bridge", "cec_volume_bridge.py", "ipk.py", "native-osd.sh", "remote-setup.sh")
 
 
 def read_appinfo(app_dir):
@@ -56,11 +56,29 @@ def package_files(app_dir, backend_dir=None):
     return sorted(out)
 
 
+def _check_ustar_path(name):
+    enc = name.encode("utf-8")
+    if len(enc) <= 100:
+        return
+    pos = 0
+    while True:
+        slash = enc.find(b"/", pos)
+        if slash < 0:
+            break
+        prefix = enc[:slash]
+        rest = enc[slash + 1:]
+        if 1 <= len(prefix) <= 155 and 1 <= len(rest) <= 100:
+            return
+        pos = slash + 1
+    raise ValueError("tar path exceeds USTAR limit: %s" % name)
+
+
 def _tar_gz(entries):
     # entries: [(имя, None | bytes)] - None = каталог
     raw = io.BytesIO()
     with tarfile.open(fileobj=raw, mode="w", format=tarfile.USTAR_FORMAT) as tar:
         for name, data in entries:
+            _check_ustar_path(name)
             ti = tarfile.TarInfo(name)
             ti.mtime = 0
             ti.uid = ti.gid = 0
@@ -80,7 +98,18 @@ def _tar_gz(entries):
 
 
 def _ar_member(name, data):
-    header = "%-16s%-12s%-6s%-6s%-8s%-10s`\n" % (name, "0", "0", "0", "100644", len(data))
+    if not isinstance(name, str) or not name:
+        raise ValueError("ar member name must be a non-empty ASCII string: %r" % (name,))
+    try:
+        name_bytes = name.encode("ascii")
+    except UnicodeEncodeError:
+        raise ValueError("ar member name must be ASCII: %r" % (name,))
+    if len(name_bytes) > 16:
+        raise ValueError("ar member name too long (max 16 bytes): %r" % (name,))
+    size_str = str(len(data))
+    if len(size_str) > 10:
+        raise ValueError("ar member data too large: %s" % name)
+    header = "%-16s%-12s%-6s%-6s%-8s%-10s`\n" % (name, "0", "0", "0", "100644", size_str)
     return header.encode("ascii") + data + (b"\n" if len(data) % 2 else b"")
 
 
@@ -133,7 +162,7 @@ def build(app_dir, out_path, backend_dir=None):
     ipk = b"!<arch>\n" + _ar_member("debian-binary", b"2.0\n") \
         + _ar_member("control.tar.gz", _tar_gz([("./", None), ("./control", control)])) \
         + _ar_member("data.tar.gz", _tar_gz(entries))
-    tmp = out_path + ".tmp"
+    tmp = "%s.tmp.%d" % (out_path, os.getpid())
     try:
         with open(tmp, "wb") as f:
             f.write(ipk)

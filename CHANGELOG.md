@@ -4,6 +4,105 @@ All notable changes to eArcNG.
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-26
+
+Full systems, security, and reliability audit fixes, `--no-overlay-fallback`, earlier `48-cec-volume-bridge` boot hook,
+and `SIGUSR1` instant native OSD sync. Checked on one TV (LG OLED65M59LA, webOS 10.3.0 / firmware 33.30.97, Sony
+HT-A8000 on eARC, Hearth launcher `com.hearthng.launcher`): `earcng.sh install` installed app 1.2.1 and bridge 1.2.1
+cleanly, kept `ui native` (both QML files + marker verified active) and `args` (`--position center-right
+--no-overlay-fallback`), installed `48-cec-volume-bridge` (0755), detected `/dev/cec0` (`lgdt-cec`),
+`soundOutput: external_arc`, baseline volume 17, and all 9 remote inputs with 1 process and 0 bytes in `.err`. Verified
+idempotent hook re-run (same PID), live `SIGUSR1` (stays alive, 0 bytes `.err`), `args` rejection (`--app-id bad`,
+`--ui native`, `""`), `--no-overlay-fallback` (`--print-config` and 3 s `--dry-run` with `CEC_MOUNTS=/dev/null`),
+`native-osd.sh` `json_field` parsing of real `luna-send` JSON (`python3` and POSIX `awk` fallback), live CEC +1/−1
+volume steps via `audio/master/volumeUp`/`volumeDown` (17 → 18 → 17: `50:7A` in 222–223 ms, `native setVolume` in
+18–42 ms, `05:45`/`05:71` `tx_status=0x01`, failed TX poll frames `tx_status=0x24` ignored), live `--arc-source eim`
+mute/unmute via `com.webos.audio/setMuted` (no `setVolume(0)` or unmute while muted, `key mute (cec)` kept `key=False`
+on subsequent reports), and `report` redaction (SSH alias, IP, key path, and home path absent). Original `args`,
+`ui native`, volume 17, and unmuted state were restored. Not tested physically in this run: full cold TV reboot into
+HDMI3 with `apply --defer` (launcher was active during the check), live `95 → 48` migration on a TV still on `95-*`,
+Active Standby wake cycle, physical Magic Remote presses, settings-screen UI / deferred status / `Test` demo Back
+interruption, and webOS 11 / other TVs or soundbars.
+
+### Added
+- **`--no-overlay-fallback` flag (`cec_volume_bridge.py`)**: in `--ui native` mode, never launch the `ui overlay`
+  app while the QML patch is inactive (e.g. during deferred boot apply or if `getVolume` state is not known yet);
+  volume values are still tracked silently and sent via `setVolume` once the patch is active.
+
+### Changed
+- **Earlier boot hook (`95-cec-volume-bridge` → `48-cec-volume-bridge`)**: runs after `45-launcher-poweron` and
+  `47-launcher-takeover` and before slower `50-*` hooks (while keeping `apply --defer`). `remote-setup.sh`
+  automatically recognizes an existing `95-cec-volume-bridge`, offers an update, migrates to
+  `48-cec-volume-bridge`, and removes the old hook.
+
+### Fixed
+- **Python bridge (`backend/cec_volume_bridge.py`)**:
+  - Synchronized `NativeSink._worker` `set_start`/`_begin_set` and `NativeSink.is_disabled()` reads under locks.
+  - Added clean `stop`-aware `Publisher.close()` / `NativeSink.close()` shutdown, `die_with_parent` on `luna-send`
+    calls, and `start_new_session=True` on `native-osd.sh revert` so `SIGTERM` waits for rollback instead of killing
+    it mid-flight.
+  - Stopped closing healthy `/dev/input/event*` descriptors on transient `EAGAIN`/`EWOULDBLOCK`/`EINTR` and guarded
+    `select.select` against `EINTR`.
+  - Fixed `AudioSubscriber` disconnect fail-open (`set_output(None)` keeps the previous non-ARC `output_ok` and skips
+    spurious `activity`/`05:71` wakeups).
+  - Added a `SIGUSR1` handler for immediate QML re-check and proactive baseline sync on inactive → active transition
+    (useful with `--no-overlay-fallback` and `apply --defer`).
+  - Aligned `NativeSink.patch_mounted()` with `native-osd.sh` (verifies both `StarfishVolume.qml` and
+    `StarfishVolumeView.qml` plus the patch marker) and cleared `NativeSink.skipped` on soundbar mute.
+  - Validated `rx_status`/`tx_status` in `CecBus.loop()` and logged failed `tx_status` in `CecBus.send()`.
+  - Tracked multi-device key holds per `(fd, code)` in `KeyState` with `release_fd()`.
+  - Made `EimPoller` thread-safe (`Hub.eim_state()` / `Hub.first_key_after()`), latched `EIM_BUS_WAIT` from the first
+    unanswered press in a burst, fixed misleading `CEC 50:7A` pause logs during grace/non-ARC states, isolated `mute`
+    presses from volume-key timing, and added `EIM_MUTE_HOLD` (0.25 s) against transient `Volume: 0` right after mute.
+  - Added NTP-safe monotonic key age `ka` alongside `kt`, `_load_prctl()` `None` fallback, stat-based `Hub.offset()`
+    caching, and calendar-accurate `stamp()`.
+- **webOS app (`app/overlay.js`, `app/overlay.css`)**:
+  - Bounded `watchFrames()` by `appearMax`, stopped re-arming `armHide` while `document.hidden`, and added
+    `cancelAnimationFrame` cleanup.
+  - Cancelled active `PalmServiceBridge` exec/locale handles and timers deterministically, rejected JSON
+    `null`/primitives/arrays, and guarded `applyLang()` to `mode === 'setup'`.
+  - Recognized deferred QML patch status (`uiNativeWait` / `nativeDeferred`) with **System** selected and two-press
+    immediate apply or cancel-to-overlay.
+  - Supported `Back`/`Esc` interruption of the **Test** demo, prevented a hidden demo from hijacking the foreground,
+    and cancelled `timers.demo` on a real `src: 'cec'` relaunch.
+  - Reset `data-variant` (`badge`) and `data-pos` (`center-right`) when omitted or invalid; deduplicated
+    dual-dispatched `webOSRelaunch` calls to `showSetup()`.
+  - Switched overlay hide timing to monotonic `performance.now()` (with `Date.now()` fallback) and preferred `ka` over
+    `kt`.
+  - Changed the primary button in `error`/`unknown` (and `missing` without a bundled backend) to **Retry** (`status`);
+    preferred the running app's own base from `location.pathname` against the `CFG.appBases` allowlist; hardened
+    `accept()`/`render()`/`t()` against prototype keys, `NaN` `seq`, and invalid `max`.
+  - Expanded `.setup-note` to 3 wrapped lines with ellipsis, added Magic Remote `:hover` styles and disabled cursor,
+    centered the busy spinner on `.hero-ring`, and fixed ring muted-at-zero precedence and `prefers-reduced-motion`
+    for `osd-bump`/`.hero-ring`.
+- **TV shell scripts & PC installer (`backend/native-osd.sh`, `backend/remote-setup.sh`, `tools/earcng.sh`)**:
+  - Made `native-osd.sh` lock acquisition atomic with safe stale reclamation and wait timeout on `revert`, held
+    `$DEFER_PID` until `$LOCK` is acquired, re-checked `disable`/`no-native`/`ui` and bridge liveness inside `$LOCK`,
+    made `wait_until_safe()` interruptible, checked standby before `foreground_app`, and matched
+    `*native-osd.sh*--defer*` in `defer_pid()` / `stop_defer()` (waiting for exit before cleanup).
+  - Made `foreground_app()` / `power_state()` JSON parsing depth-aware and fail-closed on errors, empty output, or
+    nested JSON with bounded `luna-send` timeout (`</dev/null`).
+  - Sent `SIGUSR1` to the validated bridge PID after `apply` and `revert` restarts; normalized CRLF/comments/whitespace
+    in `$DIR/launchers` and `BOOT_LAUNCHER_FILE`; added `umount -l` fallback, partial-mount cleanup, `REVERT_SETTLE`,
+    and safer `restore_app()`.
+  - Hardened `remote-setup.sh`: `args` rejects empty strings, control chars, and `--app-id`; PID cmdline is re-checked
+    before `kill -9`; added `has_hook` checks on `args`/`ui`/`switch`, `$SWITCH_PID` lock and concurrent-command guard,
+    `stop_defer` on `install`/`activate`, `wait_bridge` in `install`, `revert` before saving `ui=overlay`,
+    `install_file` temp cleanup, dangling `95-` symlink check, requirement for both QML files for `qml: yes`, and a
+    standby guard in `reopen_settings`.
+  - Hardened `tools/earcng.sh`: added `--` before `$TV` in `ssh`, removed the broken `script -q -c` branch in `check`,
+    extended `redact_tv()` for SSH config aliases, IPv6/URIs, `$SSH_KEY`, and `$HOME`, and added `EXIT` trap cleanup
+    for `/tmp/cec-volume-stage`.
+- **Packaging & release (`backend/ipk.py`, `tools/make-release.py`)**:
+  - Staged all release outputs in a temporary directory before atomically replacing files in `dist/` (existing
+    outputs are never wiped on failure), loaded `ipk.py` from the tagged tree via
+    `importlib.util.spec_from_file_location`, used PID-scoped `.tmp.<pid>` files, and validated `ar` member name/size
+    limits and POSIX USTAR path length bounds.
+- **Tests**:
+  - Removed the duplicate broken `95->48` block (`$HB` unbound) and fixed SC2337 in `tests/test_shell.sh`; added
+    regression tests across `test_bridge.py`, `test-overlay.cjs`, `test_shell.sh`, `test_installer.sh`, `test_ipk.py`,
+    and `test_release.py`; fixed page isolation and Chromium path fallback in `tests/render-preview.cjs`.
+
 ## [1.2.0] - 2026-12-11
 
 Non-disruptive `ui native` boot deferral and automatic foreground app/HDMI restoration. Checked on one TV (LG
@@ -276,7 +375,8 @@ the settings screen with the screen reopening, all settings screen buttons, `rep
   and an issue form for it.
 - Tests without a TV (Python, Node, BusyBox ash, ssh stub, Bash 3.2, shellcheck), run in CI.
 
-[Unreleased]: https://github.com/emoorpheus/earcng/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/emoorpheus/earcng/compare/v1.2.1...HEAD
+[1.2.1]: https://github.com/emoorpheus/earcng/releases/tag/v1.2.1
 [1.2.0]: https://github.com/emoorpheus/earcng/releases/tag/v1.2.0
 [1.1.4]: https://github.com/emoorpheus/earcng/releases/tag/v1.1.4
 [1.1.3]: https://github.com/emoorpheus/earcng/releases/tag/v1.1.3

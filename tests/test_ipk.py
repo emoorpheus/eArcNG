@@ -12,6 +12,8 @@ import tarfile
 import tempfile
 import unittest
 
+from unittest import mock
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 IPK_PY = os.path.join(ROOT, "backend", "ipk.py")
 APP = os.path.join(ROOT, "app")
@@ -192,7 +194,7 @@ class IpkTest(unittest.TestCase):
         shutil.copy(os.path.join(backend, "ipk.py"), part)
         r = run("build", APP, os.path.join(self.tmp, "x.ipk"), part)
         self.assertEqual(r.returncode, 1)
-        self.assertIn("backend file '95-cec-volume-bridge' not found", r.stderr)
+        self.assertIn("backend file '48-cec-volume-bridge' not found", r.stderr)
         app2 = os.path.join(self.tmp, "app2")
         shutil.copytree(APP, app2)
         os.makedirs(os.path.join(app2, "backend"))
@@ -233,6 +235,51 @@ class IpkTest(unittest.TestCase):
             text = t.extractfile("./control").read().decode()
         self.assertNotIn("\nInjected:", text)
         self.assertIn("Description: Line one Injected: bad Line three\n", text)
+
+    def test_ar_member_validation(self):
+        with self.assertRaisesRegex(ValueError, "max 16 bytes"):
+            ipk._ar_member("a" * 17, b"x")
+        with self.assertRaisesRegex(ValueError, "ASCII"):
+            ipk._ar_member("f\u00f6\u00f6", b"x")
+        with self.assertRaises(ValueError):
+            ipk._ar_member("", b"x")
+
+        class HugeData(object):
+            def __len__(self):
+                return 10 ** 10
+
+        with self.assertRaisesRegex(ValueError, "too large"):
+            ipk._ar_member("control.tar.gz", HugeData())
+
+        member = ipk._ar_member("a" * 16, b"xy")
+        self.assertEqual(len(member), 62)
+
+    def test_tar_gz_ustar_bounds(self):
+        with self.assertRaisesRegex(ValueError, "USTAR limit"):
+            ipk._tar_gz([("a" * 101, b"x")])
+        with self.assertRaisesRegex(ValueError, "USTAR limit"):
+            ipk._tar_gz([("a" * 156 + "/" + "b" * 10, b"x")])
+        with self.assertRaisesRegex(ValueError, "USTAR limit"):
+            ipk._tar_gz([("a" * 10 + "/" + "b" * 101, b"x")])
+        valid = "a" * 80 + "/" + "b" * 80
+        tgz = ipk._tar_gz([(valid, b"ok")])
+        with tarfile.open(fileobj=io.BytesIO(tgz)) as t:
+            self.assertEqual(t.extractfile(valid).read(), b"ok")
+
+    def test_build_failure_leaves_no_pid_tmp(self):
+        out = os.path.join(self.tmp, "fail.ipk")
+        seen = []
+
+        def boom(src, dst):
+            seen.append((src, dst))
+            raise OSError("simulated replace failure")
+
+        with mock.patch("ipk.os.replace", side_effect=boom):
+            with self.assertRaises(OSError):
+                ipk.build(APP, out)
+        self.assertEqual(seen, [("%s.tmp.%d" % (out, os.getpid()), out)])
+        self.assertFalse(os.path.exists(out))
+        self.assertEqual([n for n in os.listdir(self.tmp) if ".tmp" in n], [])
 
 
 if __name__ == "__main__":

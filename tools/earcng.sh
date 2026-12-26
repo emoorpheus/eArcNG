@@ -16,7 +16,24 @@ readonly RDIR=/home/root/cec-volume
 readonly APP_ID=com.github.emoorpheus.earcng
 readonly NO_BACKEND=3   # код выхода команды на ТВ: бэкенд не установлен (remote-setup.sh и мост так не выходят)
 
+STAGE_UPLOADED=0
+
+cleanup_stage() {
+	local rc=$?
+	trap - ERR EXIT
+	if [[ $STAGE_UPLOADED -eq 1 ]]; then
+		STAGE_UPLOADED=0
+		case $MODE in
+			check | try | install | report)
+				tv "rm -rf '$STAGE'" >/dev/null 2>&1 || true
+				;;
+		esac
+	fi
+	exit "$rc"
+}
+
 trap 'echo "error: line ${LINENO}: ${BASH_COMMAND}" >&2' ERR
+trap cleanup_stage EXIT
 
 usage() {
 	sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//' >&2
@@ -37,9 +54,9 @@ if [[ -n "${SSH_KEY:-}" ]]; then
 fi
 
 # shellcheck disable=SC2029  # переменные ($STAGE, $RDIR) намеренно раскрываются на ПК
-tv() { ssh "${SSH_OPTS[@]}" "$TV" "$@"; }
+tv() { ssh "${SSH_OPTS[@]}" -- "$TV" "$@"; }
 # shellcheck disable=SC2029
-tv_tty() { ssh -t "${SSH_OPTS[@]}" "$TV" "$@"; }
+tv_tty() { ssh -t "${SSH_OPTS[@]}" -- "$TV" "$@"; }
 
 # POSIX single-quote escaping for remote BusyBox sh (Bash 3.2+ and 5.2+ safe; empty input -> empty output)
 quote_args() {
@@ -56,24 +73,70 @@ quote_args() {
 }
 
 redact_tv() {
-	local host=${1#*@}
-	if [[ $host != *.* && $host != *:* ]]; then
-		host=""
+	local raw=${1:-} target host resolved="" raw_red="" host_red="" res_red="" key_red="" home_red=""
+	target=${raw#ssh://}
+	host=${target#*@}
+	case $host in
+		\[*\]:*)
+			host=${host#\[}
+			host=${host%%\]:*}
+			;;
+		\[*\])
+			host=${host#\[}
+			host=${host%%\]}
+			;;
+		*:*:*)
+			# Bare IPv6 address: keep intact
+			;;
+		*:*)
+			host=${host%%:*}
+			;;
+	esac
+	resolved=$(ssh -G ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} -- "$raw" 2>/dev/null | awk '$1=="hostname"{print $2; exit}' || true)
+	if [[ -n $raw ]] && { [[ $raw == *@* || $raw == *.* || $raw == *:* ]] || [[ ${#raw} -ge 4 ]]; }; then
+		raw_red=$raw
 	fi
-	REDACT_TV=$1 REDACT_HOST=$host awk '
-	function suball(s, needle, repl,    i, out, n) {
+	if [[ -n $host ]] && { [[ $host == *.* || $host == *:* ]] || [[ ${#host} -ge 4 ]]; }; then
+		host_red=$host
+	fi
+	if [[ -n $resolved ]] && { [[ $resolved == *.* || $resolved == *:* ]] || [[ ${#resolved} -ge 4 ]]; }; then
+		res_red=$resolved
+	fi
+	if [[ -n "${SSH_KEY:-}" && "${SSH_KEY:-}" != "/dev/null" ]]; then
+		key_red=$SSH_KEY
+	fi
+	if [[ -n "${HOME:-}" && "${HOME:-}" != "/" ]]; then
+		home_red=${HOME%/}
+	fi
+	REDACT_RAW=$raw_red REDACT_HOST=$host_red REDACT_RESOLVED=$res_red \
+		REDACT_KEY=$key_red REDACT_HOME=$home_red awk '
+	function suball(s, needle, repl, ci,    ls, ln, i, out, n) {
 		if (needle == "") return s
 		n = length(needle)
 		out = ""
-		while ((i = index(s, needle)) > 0) {
-			out = out substr(s, 1, i - 1) repl
-			s = substr(s, i + n)
+		if (ci) {
+			ln = tolower(needle)
+			while (1) {
+				ls = tolower(s)
+				i = index(ls, ln)
+				if (i == 0) break
+				out = out substr(s, 1, i - 1) repl
+				s = substr(s, i + n)
+			}
+		} else {
+			while ((i = index(s, needle)) > 0) {
+				out = out substr(s, 1, i - 1) repl
+				s = substr(s, i + n)
+			}
 		}
 		return out s
 	}
 	{
-		$0 = suball($0, ENVIRON["REDACT_TV"], "<TV>")
-		$0 = suball($0, ENVIRON["REDACT_HOST"], "<TV>")
+		$0 = suball($0, ENVIRON["REDACT_KEY"], "<SSH_KEY>", 0)
+		$0 = suball($0, ENVIRON["REDACT_HOME"], "<HOME>", 0)
+		$0 = suball($0, ENVIRON["REDACT_RAW"], "<TV>", 1)
+		$0 = suball($0, ENVIRON["REDACT_HOST"], "<TV>", 1)
+		$0 = suball($0, ENVIRON["REDACT_RESOLVED"], "<TV>", 1)
 		print
 	}'
 }
@@ -127,12 +190,9 @@ if [ -d "$trk" ]; then
 	if [ -e "$trk/disable" ]; then state=disabled; fi
 	echo "trk501 lg-soundbar-volume-osd: installed ($state) - only one of the two may be active"
 fi
-if command -v script >/dev/null 2>&1; then
-	script -q -c "luna-send -n 1 luna://com.webos.service.audio/master/getVolume '{}'" /dev/null 2>/dev/null \
-		| grep -o '"soundOutput": *"[^"]*"' | head -n 1
-elif command -v luna-send >/dev/null 2>&1; then
+if command -v luna-send >/dev/null 2>&1; then
 	luna-send -n 1 luna://com.webos.service.audio/master/getVolume '{}' </dev/null 2>/dev/null \
-		| grep -o '"soundOutput": *"[^"]*"' | head -n 1
+		| grep -o '"soundOutput"[[:space:]]*:[[:space:]]*"[^"]*"' | head -n 1
 fi
 TVEOF
 	# проба /dev/cec* (только чтение) и QML-патча (копии во временном каталоге) - кодом из stage
@@ -148,6 +208,7 @@ local_version() {
 # Всё, что нужно для issue: модель/прошивка, preflight, проба CEC и QML-патча, status, лог. Адрес ТВ не пишется.
 report() {
 	local file=${REPORT_FILE:-earcng-report.txt}
+	STAGE_UPLOADED=1
 	{
 		echo "eArcNG report: $(date -u '+%Y-%m-%d %H:%M UTC'), installer $(local_version)"
 		echo
@@ -170,6 +231,7 @@ TVEOF
 		tv "sh '$STAGE/backend/remote-setup.sh' log" || echo "(failed: exit $?)"
 		tv "rm -rf '$STAGE'" >/dev/null 2>&1 || true
 	} 2>&1 | redact_tv "$TV" | tee "$file"
+	STAGE_UPLOADED=0
 	echo
 	echo "Saved: $file"
 	if command -v pbcopy >/dev/null 2>&1 && pbcopy < "$file"; then
@@ -187,15 +249,18 @@ TVEOF
 }
 
 upload() {
+	STAGE_UPLOADED=1
 	(cd "$ROOT" && COPYFILE_DISABLE=1 tar -cf - backend app) \
 		| tv "rm -rf '$STAGE' && mkdir -p '$STAGE' && tar -xf - -C '$STAGE'"
 }
 
 install_from_stage() {
-	local force_q
+	local force_q rc=0
 	force_q=$(quote_args "${FORCE:-}")
 	echo "== install"
-	tv "FORCE=${force_q% } sh '$STAGE/backend/remote-setup.sh' install '$STAGE'; rc=\$?; rm -rf '$STAGE'; exit \$rc"
+	tv "FORCE=${force_q% } sh '$STAGE/backend/remote-setup.sh' install '$STAGE'; rc=\$?; rm -rf '$STAGE'; exit \$rc" || rc=$?
+	STAGE_UPLOADED=0
+	return "$rc"
 }
 
 # remote-setup.sh <действие> на ТВ. Без установленного бэкенда (например, приложение поставлено через Homebrew
@@ -239,7 +304,7 @@ not_installed() {
 }
 
 try_dry_run() {
-	local secs=${TRY_SECONDS:-90}
+	local secs=${TRY_SECONDS:-90} rc=0
 	if ! [[ $secs =~ ^[0-9]+$ ]]; then
 		echo "TRY_SECONDS must be a whole number" >&2
 		exit 2
@@ -247,13 +312,16 @@ try_dry_run() {
 	upload
 	echo "== dry run on the TV for ${secs}s (Ctrl+C stops). Nothing is installed or sent to the CEC bus/overlay."
 	echo "   Press: 3 single taps, 5 fast taps, hold 2 s, mute twice, then change volume in your soundbar's app or remote."
-	tv_tty "python3 '$STAGE/backend/cec_volume_bridge.py' --dry-run --debug --log-file /dev/null --exit-after $secs $(quote_args "$@"); rc=\$?; rm -rf '$STAGE'; exit \$rc"
+	tv_tty "python3 '$STAGE/backend/cec_volume_bridge.py' --dry-run --debug --log-file /dev/null --exit-after $secs $(quote_args "$@"); rc=\$?; rm -rf '$STAGE'; exit \$rc" || rc=$?
+	STAGE_UPLOADED=0
+	return "$rc"
 }
 
 case $MODE in
 	check)
 		check
 		tv "rm -rf '$STAGE'"
+		STAGE_UPLOADED=0
 		;;
 	try) try_dry_run "$@" ;;
 	install)

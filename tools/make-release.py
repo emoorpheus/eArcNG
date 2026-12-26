@@ -15,6 +15,7 @@
 # repo.json in the repository root is not written here: its manifestUrl is .../releases/latest/download/...
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -76,7 +77,7 @@ def sha256(path):
 
 
 def write(path, text):
-    tmp = path + ".tmp"
+    tmp = "%s.tmp.%d" % (path, os.getpid())
     try:
         with open(tmp, "wb") as f:
             f.write(text.encode("utf-8"))
@@ -109,53 +110,83 @@ def make(args):
             raise Fail("git tag %s not found: git tag -a %s -m \"eArcNG %s\" (or --draft for a test build)"
                        % (tag, tag, version))
     out = os.path.abspath(args.out or os.path.join(ROOT, "dist"))
-    os.makedirs(out, exist_ok=True)
     ipk_name = "%s_%s_all.ipk" % (app_id, version)
     manifest_name = "%s.manifest.json" % app_id
     zip_name = "earcng-%s.zip" % version
-    for name in (ipk_name, manifest_name, zip_name, "SHA256SUMS", "repo.json"):
-        if os.path.exists(os.path.join(out, name)):
-            os.remove(os.path.join(out, name))
     files = [ipk_name, manifest_name]
     tmp = tempfile.mkdtemp(prefix="earcng-release-")
+    stage = os.path.join(tmp, "stage")
     try:
+        os.makedirs(stage, exist_ok=True)
         if not args.draft:
             prefix = "earcng-%s" % version
-            git("archive", "--format=zip", "--prefix=%s/" % prefix, "-o", os.path.join(out, zip_name), tag)
+            staged_zip = os.path.join(stage, zip_name)
+            git("archive", "--format=zip", "--prefix=%s/" % prefix, "-o", staged_zip, tag)
             files.append(zip_name)
-            with zipfile.ZipFile(os.path.join(out, zip_name)) as z:
+            with zipfile.ZipFile(staged_zip) as z:
                 z.extractall(tmp)
             tree = os.path.join(tmp, prefix)
             info, *found = versions(tree)
             if found != [version] * 3:
                 raise Fail("the tag %s has other versions: %s" % (tag, ", ".join(map(str, found))))
         sys.dont_write_bytecode = True                 # без __pycache__ в backend/
-        sys.path.insert(0, os.path.join(tree, "backend"))
-        import ipk
-        ipk_path = os.path.join(out, ipk_name)
-        ipk.build(os.path.join(tree, "app"), ipk_path, os.path.join(tree, "backend"))
+        ipk_file = os.path.join(tree, "backend", "ipk.py")
+        spec = importlib.util.spec_from_file_location("earcng_ipk_build", ipk_file)
+        if spec is None or spec.loader is None:
+            raise Fail("could not load %s" % ipk_file)
+        ipk_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ipk_mod)
+        staged_ipk = os.path.join(stage, ipk_name)
+        ipk_mod.build(os.path.join(tree, "app"), staged_ipk, os.path.join(tree, "backend"))
+        base = args.base_url.rstrip("/") if args.base_url else "%s/releases/download/%s" % (REPO, tag)
+        manifest = {
+            "id": app_id,
+            "version": version,
+            "type": "web",
+            "title": info["title"],
+            "appDescription": info.get("appDescription", info["title"]),
+            "iconUri": ICON_URI,
+            "sourceUrl": REPO,
+            "rootRequired": True,
+            "ipkUrl": "%s/%s" % (base, ipk_name),
+            "ipkHash": {"sha256": sha256(staged_ipk)},
+            "ipkSize": os.path.getsize(staged_ipk),
+        }
+        write(os.path.join(stage, manifest_name), json.dumps(manifest, indent=2) + "\n")
+        if args.base_url:
+            write(os.path.join(stage, "repo.json"),
+                  json.dumps(repo_json(info, "%s/%s" % (base, manifest_name)), indent=2) + "\n")
+            files.append("repo.json")
+        sums = "".join("%s  %s\n" % (sha256(os.path.join(stage, n)), n) for n in files)
+        write(os.path.join(stage, "SHA256SUMS"), sums)
+        os.makedirs(out, exist_ok=True)
+        staged_copies = []
+        try:
+            for n in files + ["SHA256SUMS"]:
+                tmp_dst = os.path.join(out, "%s.tmp.%d" % (n, os.getpid()))
+                staged_copies.append((tmp_dst, os.path.join(out, n)))
+                shutil.copy2(os.path.join(stage, n), tmp_dst)
+                os.chmod(tmp_dst, 0o644)
+            for tmp_dst, final_dst in staged_copies:
+                os.replace(tmp_dst, final_dst)
+        except Exception:
+            for tmp_dst, _ in staged_copies:
+                try:
+                    os.remove(tmp_dst)
+                except OSError:
+                    pass
+            raise
+        stale = []
+        if not args.base_url:
+            stale.append("repo.json")
+        if args.draft:
+            stale.append(zip_name)
+        for n in stale:
+            stale_path = os.path.join(out, n)
+            if os.path.exists(stale_path):
+                os.remove(stale_path)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    base = args.base_url.rstrip("/") if args.base_url else "%s/releases/download/%s" % (REPO, tag)
-    manifest = {
-        "id": app_id,
-        "version": version,
-        "type": "web",
-        "title": info["title"],
-        "appDescription": info.get("appDescription", info["title"]),
-        "iconUri": ICON_URI,
-        "sourceUrl": REPO,
-        "rootRequired": True,
-        "ipkUrl": "%s/%s" % (base, ipk_name),
-        "ipkHash": {"sha256": sha256(ipk_path)},
-        "ipkSize": os.path.getsize(ipk_path),
-    }
-    write(os.path.join(out, manifest_name), json.dumps(manifest, indent=2) + "\n")
-    if args.base_url:
-        write(os.path.join(out, "repo.json"), json.dumps(repo_json(info, "%s/%s" % (base, manifest_name)), indent=2) + "\n")
-        files.append("repo.json")
-    sums = "".join("%s  %s\n" % (sha256(os.path.join(out, n)), n) for n in files)
-    write(os.path.join(out, "SHA256SUMS"), sums)
     print("eArcNG %s%s -> %s" % (version, " (draft: working tree)" if args.draft else " (from tag %s)" % tag, out))
     for n in files + ["SHA256SUMS"]:
         print("  %-48s %8d bytes" % (n, os.path.getsize(os.path.join(out, n))))

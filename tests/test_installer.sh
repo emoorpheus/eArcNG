@@ -30,14 +30,39 @@ echo "$SAFE" > "$T/home/root/cec-volume/args"
 # заглушка ssh: пропускает опции и хост, выполняет команду локально в окружении "ТВ"
 cat > "$T/bin/ssh" <<STUB
 #!/bin/sh
+if [ "\${1:-}" = -G ]; then
+	shift
+	while [ \$# -gt 0 ]; do
+		case \$1 in -o|-i) shift 2 ;; --) shift; break ;; -*) shift ;; *) break ;; esac
+	done
+	if [ -n "\${FAKE_SSH_RESOLVE:-}" ]; then
+		echo "hostname \$FAKE_SSH_RESOLVE"
+	else
+		t=\${1:-}
+		t=\${t#ssh://}
+		echo "hostname \${t#*@}"
+	fi
+	exit 0
+fi
+saw_sep=0
 while [ \$# -gt 0 ]; do
-	case \$1 in -o|-i) shift 2 ;; -t) echo tty >> "$T/ssh-tty"; shift ;; *) break ;; esac
+	case \$1 in -o|-i) shift 2 ;; -t) echo tty >> "$T/ssh-tty"; shift ;; --) saw_sep=1; shift; break ;; *) break ;; esac
 done
+echo "\$saw_sep" >> "$T/ssh-sep"
 if [ -n "\${FAKE_SSH_WARN:-}" ] && [ ! -e "$T/ssh-warned" ]; then
 	: > "$T/ssh-warned"
 	echo "Warning: Permanently added '\${1#*@}' (ED25519) to the list of known hosts." >&2
 fi
+if [ -n "\${FAKE_SSH_STDERR:-}" ] && [ ! -e "$T/ssh-stderr-sent" ]; then
+	: > "$T/ssh-stderr-sent"
+	printf '%s\n' "\$FAKE_SSH_STDERR" >&2
+fi
 echo "\$1" >> "$T/ssh-hosts"; shift
+if [ -n "\${FAKE_PROBE_FAIL:-}" ]; then
+	case "\$*" in
+		*--probe*) exit 1 ;;
+	esac
+fi
 export PATH="$T/bb:\$PATH" CEC_DIR="$T/home/root/cec-volume" HOOKDIR="$T/var/lib/webosbrew/init.d" RUNDIR="$T/tmp"
 export APP_BASES="$T/media/developer/apps/usr/palm/applications" CEC_ALLOW_NONROOT=1 TRK_DIR="$T/home/root/volume-osd"
 export QML_VIEWS="$T/views" MOUNTS_FILE="$T/mounts" FAKE_LUNA_LOG="$T/luna.log"
@@ -63,8 +88,12 @@ check "  ... and with getArcVolume" grep -qx 'EIM getArcVolume: Volume 11 - --ar
 check "eArcNG app: not installed yet" grep -qx 'eArcNG app: not installed yet (install builds and installs it)' <<<"$out"
 check "eARC Volume Overlay found: not needed" grep -q "^eARC Volume Overlay (Nikolay1243): $OLD (version 1.4.0) - not needed: install turns off its watcher.js" <<<"$out"
 check "QML compositor detected" grep -q 'UI: QML compositor .*(ui native)' <<<"$out"
+check "soundOutput appears in check" grep -q '"soundOutput"[[:space:]]*:[[:space:]]*"external_arc"' <<<"$out"
 check "native OSD patch checked from stage" grep -q '^native OSD: applicable' <<<"$out"
 check "check leaves no stage" test ! -d /tmp/cec-volume-stage
+check "ssh receives -- before host" test -s "$T/ssh-sep" -a -z "$(grep -vx 1 "$T/ssh-sep")"
+if out=$(FAKE_PROBE_FAIL=1 "$INST" root@192.0.2.10 check 2>&1); then rc=0; else rc=$?; fi
+check "check failure after upload fails and still removes stage" test "$rc" != 0 -a ! -d /tmp/cec-volume-stage
 
 echo "== install gate passes FORCE through"
 touch "$T/var/lib/webosbrew/init.d/60-volume-osd"
@@ -132,12 +161,41 @@ check "  ... QML bind-mounts: TV path + jail copies as a number" \
 check "  ... preflight without the address" grep -qx '== preflight on the TV' "$R"
 check "  ... eArcNG app and its version" grep -qxF "eArcNG app: $APP (version $ver)" "$R"
 check "  ... python3 and the QML patch check" test -n "$(grep '^python3: 3\.' "$R")" -a -n "$(grep '^native OSD: applicable' "$R")"
+check "  ... soundOutput appears in report" grep -q '"soundOutput"[[:space:]]*:[[:space:]]*"external_arc"' "$R"
 check "  ... status: running, qml: yes" test "$(grep -A1 -x '== status' "$R" | tail -n 1)" = running -a -n "$(grep -x 'qml: yes' "$R")"
 check "  ... log section" test -n "$(sed -n '/^== log$/,$p' "$R" | grep 'config: ')"
 check "  ... no TV address anywhere" test -z "$(grep -F '192.0.2.10' "$R")"
 check "  ... stage removed" test ! -d /tmp/cec-volume-stage
 check "  ... copied to the clipboard (pbcopy)" cmp -s "$R" "$T/clipboard"
 check "  ... where to paste it" grep -qF 'https://github.com/emoorpheus/earcng/issues/new?template=report.yml' <<<"$out"
+
+echo "== redact_tv and quote_args"
+rm -f "$T/ssh-stderr-sent"
+FAKE_SSH_RESOLVE=192.0.2.55 FAKE_SSH_STDERR="Connecting to 192.0.2.55 via tvpower" \
+	REPORT_FILE=$T/rep-alias.txt "$INST" tv report >/dev/null 2>&1
+check "redact_tv: short alias resolved IP redacted" test -z "$(grep -F '192.0.2.55' "$T/rep-alias.txt")"
+check "redact_tv: short alias 'tv' does not corrupt tvpower" grep -qF 'via tvpower' "$T/rep-alias.txt"
+rm -f "$T/ssh-stderr-sent"
+FAKE_SSH_STDERR="bad host 2001:db8::1 and root@[2001:db8::1]" \
+	REPORT_FILE=$T/rep-v6.txt "$INST" 'root@[2001:db8::1]' report >/dev/null 2>&1
+check "redact_tv: IPv6 address redacted" test -z "$(grep -F '2001:db8::1' "$T/rep-v6.txt")"
+rm -f "$T/ssh-stderr-sent"
+mkdir -p "$T/fakehome/.ssh"
+: > "$T/fakehome/.ssh/id_test"
+HOME=$T/fakehome SSH_KEY=$T/fakehome/.ssh/id_test \
+	FAKE_SSH_STDERR="target ssh://root@192.0.2.10:22 key=$T/fakehome/.ssh/id_test home=$T/fakehome/dir" \
+	REPORT_FILE=$T/rep-uri.txt "$INST" 'ssh://root@192.0.2.10:22' report >/dev/null 2>&1
+check "redact_tv: ssh:// URI IP redacted" test -z "$(grep -F '192.0.2.10' "$T/rep-uri.txt")"
+check "redact_tv: SSH_KEY redacted before HOME" grep -qF 'key=<SSH_KEY>' "$T/rep-uri.txt"
+check "redact_tv: HOME redacted" grep -qF 'home=<HOME>/dir' "$T/rep-uri.txt"
+qa_out=$(bash -c '
+	fn=$(sed -n "/^quote_args() {/,/^}/p" "$1")
+	eval "$fn"
+	quoted=$(quote_args "a'\''b" "c d" "\$x" "\`id\`" "")
+	eval "set -- $quoted"
+	test "$#" = 5 && test "$1" = "a'\''b" && test "$2" = "c d" && test "$3" = "\$x" && test "$4" = "\`id\`" && test "$5" = ""
+' _ "$INST" 2>&1 && echo OK || echo BAD)
+check "quote_args preserves quotes, spaces, metacharacters, empty arg" test "$qa_out" = OK
 
 echo "== uninstall / usage"
 check "uninstall" grep -qx uninstalled <<<"$("$INST" root@192.0.2.10 uninstall)"
@@ -176,7 +234,7 @@ if out=$("$INST" root@192.0.2.10 restart 2>&1); then rc=0; else rc=$?; fi
 check "restart: exit 1, backend not installed" test "$rc" = 1 -a -n "$(grep '^error: the eArcNG backend is not installed on this TV' <<<"$out")"
 check "uninstall from the app's copy" grep -qx uninstalled <<<"$("$INST" root@192.0.2.10 uninstall 2>&1)"
 check "  ... eArcNG app removed" test ! -e "$APP"
-check "  ... no backend, no hook left" test ! -e "$T/home/root/cec-volume" -a ! -e "$T/var/lib/webosbrew/init.d/95-cec-volume-bridge"
+check "  ... no backend, no hook left" test ! -e "$T/home/root/cec-volume" -a ! -e "$T/var/lib/webosbrew/init.d/48-cec-volume-bridge" -a ! -e "$T/var/lib/webosbrew/init.d/95-cec-volume-bridge"
 
 if out=$("$INST" 2>&1); then rc=0; else rc=$?; fi
 check "no args -> usage, exit 2" test "$rc" = 2

@@ -21,6 +21,7 @@
 Python 3.6+, только стандартная библиотека, запуск от root.  --help - все параметры.
 """
 import argparse
+import calendar
 import ctypes
 import errno
 import fcntl
@@ -39,13 +40,15 @@ import sys
 import threading
 import time
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 DEFAULT_APP_ID = "com.github.emoorpheus.earcng"
 STATE_DIR = "/home/root/cec-volume"
 AUDIO_GET_VOLUME = "luna://com.webos.service.audio/master/getVolume"
 AUDIO_SET_VOLUME = "luna://com.webos.service.audio/master/setVolume"
 EIM_GET_ARC_VOLUME = "luna://com.webos.service.eim/getArcVolume"
 QML_VOLUME = "/usr/lib/qml/WebOSCompositor/views/volume/StarfishVolume.qml"
+QML_VIEW = "/usr/lib/qml/WebOSCompositor/views/StarfishVolumeView.qml"
+QML_MARK = "// cec-volume-bridge: native volume OSD patch (method: trk501/lg-soundbar-volume-osd)"
 APP_LAUNCH = "luna://com.webos.applicationManager/launch"
 POSITIONS = ("top-right", "top-left", "top-center", "center-right", "center-left",
              "bottom-right", "bottom-left", "bottom-center")
@@ -66,6 +69,7 @@ EIM_IDLE = 1.0             # с: опрос в остальное время
 EIM_GRACE = 2.0            # с: auto - после старта сначала ждать CEC-шину
 EIM_BUS_WAIT = 1.0         # с: auto - шина работает, но после нажатия 50:7A нет столько -> EIM
 EIM_SETTLE = 0.5           # с: EIM - "то же значение" раньше этого после нажатия ещё не ответ саундбара
+EIM_MUTE_HOLD = 0.25       # с: EIM raw=0 сразу после нажатия mute игнорируется до прихода TV muteStatus
 EIM_FAILS = 5              # неудач getArcVolume подряд -> компонент недоступен (повтор через 60 с)
 EIM_TIMEOUT = 1.5          # с: один вызов luna-send
 REJECT_RELOG = 300.0       # с: тот же отказ launch пишется в лог не чаще
@@ -90,6 +94,8 @@ CAP_NAMES = ((0x1, "PHYS_ADDR"), (0x2, "LOG_ADDRS"), (0x4, "TRANSMIT"), (0x8, "P
              (0x20, "MONITOR_ALL"), (0x40, "NEEDS_HPD"), (0x80, "MONITOR_PIN"), (0x100, "CONNECTOR_INFO"))
 CEC_CAP_TRANSMIT = 0x4
 CEC_MSG = struct.Struct("=QQIIII16sBBBBBBBx")   # struct cec_msg, 56 байт
+CEC_RX_STATUS_OK = 0x01
+CEC_TX_STATUS_OK = 0x01
 # --- evdev ------------------------------------------------------------------
 INPUT_EVENT = struct.Struct("llHHi")             # struct input_event (нативный long)
 EV_KEY = 0x01
@@ -222,6 +228,11 @@ class Hub(object):
         self.output = None
         self.output_ok = True
         self.key_at = -1e9
+        self.mute_key_at = -1e9
+        self.key_seq = 0
+        self._key_times = []        # bounded (max 64) list of (seq, ts) for volume keys only
+        self._offset_stat = None
+        self._offset_val = 0
         self.key_since_report = False
         self.last_publish_at = -1e9
         self.last_limit_at = -1e9
@@ -234,11 +245,20 @@ class Hub(object):
         self.on_arc_ready = None     # threading.Event for CecBus: re-query 05:71 when switching back to ARC
 
     def offset(self):
-        try:
-            with open(self.cfg.offset_file) as f:      # читается каждый раз - правка без рестарта
-                return int(f.read().strip() or 0)
-        except (OSError, ValueError):
-            return 0
+        with self.lock:
+            try:
+                st = os.stat(self.cfg.offset_file)
+                key = (st.st_ino, st.st_size, getattr(st, "st_mtime_ns", st.st_mtime),
+                       getattr(st, "st_ctime_ns", st.st_ctime))
+                if key == self._offset_stat:
+                    return self._offset_val
+                with open(self.cfg.offset_file) as f:
+                    val = int(f.read().strip() or 0)
+                self._offset_stat, self._offset_val = key, val
+                return val
+            except (OSError, ValueError):
+                self._offset_stat, self._offset_val = None, 0
+                return 0
 
     def display(self, raw):
         shown = int(raw * self.cfg.scale + 0.5) + self.cfg.offset + self.offset()
@@ -246,8 +266,14 @@ class Hub(object):
 
     def set_output(self, name):
         with self.lock:
-            ok = output_allowed(name, self.cfg)
             prev_output, prev_ok = self.output, self.output_ok
+            if name is None:
+                ok = True if self.cfg.any_output else prev_ok
+                if prev_output is not None:
+                    log("sound output: unknown (subscription lost) -> indicator %s" % ("on" if ok else "off"))
+                self.output, self.output_ok = None, ok
+                return
+            ok = output_allowed(name, self.cfg)
             if name != prev_output:
                 log("sound output: %s -> indicator %s" % (name or "unknown", "on" if ok else "off"))
             if not ok and self.native is not None and hasattr(self.native, "clear_skipped"):
@@ -260,8 +286,39 @@ class Hub(object):
             if ok and self.on_arc_ready is not None and (not prev_ok or (prev_output is None and self.raw is None)):
                 self.on_arc_ready.set()
 
+    def eim_state(self):
+        with self.lock:
+            return self.output_ok, self.key_at, self.mute_key_at, self.key_seq
+
+    def first_key_after(self, after_seq, min_ts):
+        with self.lock:
+            for seq, ts in self._key_times:
+                if seq > after_seq and ts >= min_ts:
+                    return ts
+            return None
+
+    def check_native(self, force=False):
+        with self.lock:
+            if self.native is None:
+                return False
+            if hasattr(self.native, "refresh_transition"):
+                mounted, became = self.native.refresh_transition(force=force)
+                if hasattr(self.native, "take_activated") and self.native.take_activated():
+                    became = True
+            elif hasattr(self.native, "refresh"):
+                mounted, became = self.native.refresh(force=force), False
+            else:
+                return self.native_on()
+            if (became and self.raw is not None and self.output_ok and not self.mute
+                    and self.tv_mute is False and self.native_on()):
+                self._native(self.raw, self.mute, True, False, False)
+            return mounted
+
     def native_on(self):
         return self.native is not None and self.native.active()
+
+    def overlay_allowed(self):
+        return self.native is None or getattr(self.cfg, "overlay_fallback", True)
 
     def set_tv_state(self, volume, mute):
         with self.lock:
@@ -269,8 +326,10 @@ class Hub(object):
                 self.tv_mute = mute
             if self.native is None:
                 return
+            disabled = (self.native.is_disabled() if hasattr(self.native, "is_disabled")
+                        else getattr(self.native, "disabled", None) is not None)
             if hasattr(self.native, "clear_skipped") and (not self.output_ok or not self.native.refresh()
-                                                          or self.native.disabled is not None):
+                                                          or disabled):
                 self.native.clear_skipped()
             if self.native.tv_state(volume, mute) and self.raw is not None and self.output_ok and self.native_on():
                 self._native(self.raw, self.mute, True, False, False)    # TV state just became known
@@ -295,15 +354,27 @@ class Hub(object):
     def on_key(self, kind, source):
         with self.lock:
             now = self.clock()
+            if kind == "mute":
+                self.mute_key_at = now
+                dbg("key %s (%s)" % (kind, source))
+                if self.activity is not None:
+                    self.activity.set()
+                return
             self.key_at = now
             self.key_since_report = True
+            self.key_seq += 1
+            self._key_times.append((self.key_seq, now))
+            if len(self._key_times) > 64:
+                del self._key_times[:-64]
             self._key_time(kind, source, now)
             dbg("key %s (%s)" % (kind, source))
             if self.activity is not None:
                 self.activity.set()                  # опрос EIM - сразу и часто
             if self.native_on():
                 return                               # нативный индикатор появляется сам, мгновенно
-            if not self.output_ok or self.raw is None or kind == "mute":
+            if not self.overlay_allowed():
+                return
+            if not self.output_ok or self.raw is None:
                 return
             if self._at_limit(kind):
                 # на 0/100 саундбар часто молчит - повторно показать границу (не чаще 300 мс)
@@ -326,6 +397,10 @@ class Hub(object):
     def on_level(self, raw, mute, source):
         """Volume without an Audio Status byte (EIM getArcVolume). mute None -> TV muteStatus if known."""
         with self.lock:
+            if (mute is None and raw == 0 and self.raw not in (None, 0) and not self.tv_mute
+                    and (self.clock() - self.mute_key_at) < EIM_MUTE_HOLD):
+                dbg("eim raw=0 right after mute key ignored (waiting for TV muteStatus)")
+                return
             eff_mute = bool(self.tv_mute) if mute is None else mute
             self._on_volume(raw, eff_mute, source, EIM_SETTLE)
 
@@ -347,6 +422,10 @@ class Hub(object):
             if self.native_on():
                 self._native(raw, mute, first, changed, key_recent)
                 return
+            if not self.overlay_allowed():
+                if first and not key_recent:
+                    log("baseline volume %d%s (not shown)" % (raw, " muted" if mute else ""))
+                return
             if first and not key_recent:
                 log("baseline volume %d%s (not shown)" % (raw, " muted" if mute else ""))
                 return
@@ -357,6 +436,8 @@ class Hub(object):
 
     def _native(self, raw, mute, first, changed, key_recent):
         if mute:
+            if hasattr(self.native, "clear_skipped"):
+                self.native.clear_skipped()
             dbg("native: soundbar muted - TV value untouched")
             return
         value = self.display(raw)
@@ -372,7 +453,9 @@ class Hub(object):
         if not self.native_on():
             return
         if ev[0] == "level":
-            if self.raw is not None and ev[1] & 0x7F == self.raw:
+            with self.lock:
+                cur_raw = self.raw
+            if cur_raw is not None and ev[1] & 0x7F == cur_raw:
                 return                               # тот же уровень, что у саундбара - безвредно
             self.native.feedback(now, idle, "05:73:%02X" % ev[1])
         elif ev[0] == "key" and ev[1] != "mute":
@@ -394,30 +477,116 @@ class Hub(object):
         if now - ref < ttl:
             # оверлей гаснет через ttl после ПОСЛЕДНЕГО НАЖАТИЯ (как нативный), а не после ответа саундбара
             p["kt"] = int(ref_wall * 1000)
+            p["ka"] = max(0, int(round((now - ref) * 1000)))
             self.visible_until = max(ref + ttl, now + MIN_VISIBLE)
         else:
             self.visible_until = now + ttl
         self.publish(p)
 
 
+def _terminate_proc(proc, grace=0.5, close_stdout=False):
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            try:
+                if grace > 0:
+                    proc.terminate()
+                else:
+                    proc.kill()
+            except OSError:
+                return
+            if grace > 0:
+                try:
+                    proc.wait(timeout=grace)
+                except subprocess.TimeoutExpired:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                    try:
+                        proc.wait(timeout=1.0)
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            else:
+                try:
+                    proc.wait(timeout=1.0)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+    finally:
+        if close_stdout and proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+
+
+def _run_cancellable(cmd, timeout, cv, stop, set_proc):
+    with cv:
+        if stop.is_set():
+            return None
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, preexec_fn=die_with_parent)
+    with cv:
+        set_proc(proc)
+        stopping = stop.is_set()
+    if stopping:
+        _terminate_proc(proc, close_stdout=True)
+        with cv:
+            set_proc(None, proc)
+        return None
+    try:
+        out, _ = proc.communicate(timeout=timeout)
+        return proc.returncode, out.decode("utf-8", "replace")
+    except subprocess.TimeoutExpired:
+        _terminate_proc(proc, grace=0.0, close_stdout=True)
+        raise
+    finally:
+        with cv:
+            set_proc(None, proc)
+
+
 class Publisher(object):
     """luna-send .../applicationManager/launch: один запрос в полёте, побеждает последнее значение."""
 
-    def __init__(self, app_id, extra, dry_run=False, timeout=3.0):
+    def __init__(self, app_id, extra, dry_run=False, timeout=3.0, stop=None):
         self.app_id, self.extra, self.dry_run, self.timeout = app_id, extra, dry_run, timeout
         self.sid = "%08x" % random.getrandbits(32)     # id сессии: оверлей отбросит старые seq
         self.seq = 0
         self.pending = None
         self.cv = threading.Condition()
+        self._stop = stop if stop is not None else threading.Event()
+        self._proc = None
+        self._thread = None
         self.luna = shutil.which("luna-send") or "/usr/bin/luna-send"
         self.reject, self.reject_at, self.reject_count = None, -1e9, 0
         if not dry_run:
             t = threading.Thread(target=self._worker, name="publisher")
             t.daemon = True
+            self._thread = t
             t.start()
+
+    def _set_proc(self, proc, match=None):
+        if proc is not None or self._proc is match:
+            self._proc = proc
+
+    def close(self, timeout=1.5):
+        with self.cv:
+            self._stop.set()
+            self.pending = None
+            proc = self._proc
+            self.cv.notify_all()
+        _terminate_proc(proc)
+        t = self._thread
+        if t is not None and t is not threading.current_thread():
+            t.join(timeout)
 
     def __call__(self, params):
         with self.cv:
+            if self._stop.is_set():
+                return
             self.seq += 1
             p = dict(params)
             p.update(self.extra)
@@ -428,23 +597,31 @@ class Publisher(object):
                 sys.stdout.flush()
                 log(line, echo=False)
                 return
-            self.pending = p                  # перезаписывает невыпущенное старое значение
+            self.pending = (time.monotonic(), p)  # перезаписывает невыпущенное старое значение
             self.cv.notify()
 
     def _worker(self):
         while True:
             with self.cv:
-                while self.pending is None:
+                while self.pending is None and not self._stop.is_set():
                     self.cv.wait()
-                p, self.pending = self.pending, None
+                if self._stop.is_set():
+                    self.pending = None
+                    return
+                (emit_mono, p), self.pending = self.pending, None
+            if "ka" in p:
+                p = dict(p)
+                p["ka"] = p["ka"] + max(0, int(round((time.monotonic() - emit_mono) * 1000)))
             payload = json.dumps({"id": self.app_id, "params": p}, separators=(",", ":"))
             t0 = time.monotonic()
             try:
-                r = subprocess.run([self.luna, "-n", "1", APP_LAUNCH, payload], stdin=subprocess.DEVNULL,
-                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=self.timeout)
-                out = r.stdout.decode("utf-8", "replace")
-                if r.returncode != 0 or luna_rejected(out):
-                    err = out.strip()[:300] or ("exit %d" % r.returncode)
+                res = _run_cancellable([self.luna, "-n", "1", APP_LAUNCH, payload],
+                                       self.timeout, self.cv, self._stop, self._set_proc)
+                if res is None or self._stop.is_set():
+                    return
+                rc, out = res
+                if rc != 0 or luna_rejected(out):
+                    err = out.strip()[:300] or ("exit %d" % rc)
                     self.rejected(err, time.monotonic())
                 dbg("launch %s/%s %d in %d ms" % (p["reason"], p["seq"], p["volume"],
                                                   (time.monotonic() - t0) * 1000))
@@ -452,7 +629,7 @@ class Publisher(object):
                 log("launch timed out")
             except OSError as e:
                 log("luna-send failed: %s" % e)
-                time.sleep(1)
+                self._stop.wait(1.0)
 
     def rejected(self, text, now):
         # приложение удалили (например, в Homebrew Channel), а мост работает: не писать отказ на каждое нажатие
@@ -470,11 +647,27 @@ class NativeSink(object):
     а появляется и гаснет сам - мгновенно и с нативными таймингами. Правила trk501: пока ТВ или саундбар
     в mute - ничего не трогать (setVolume снимает mute); без нажатия - только при расхождении."""
 
-    def __init__(self, dry_run=False, clock=time.monotonic, timeout=3.0):
+    def __init__(self, dry_run=False, clock=time.monotonic, timeout=3.0, overlay_fallback=True, stop=None):
         self.dry_run, self.clock, self.timeout = dry_run, clock, timeout
+        self.overlay_fallback = overlay_fallback
         self.mounts = os.environ.get("CEC_MOUNTS", "/proc/mounts")      # переопределяются в тестах
         self.qml = os.environ.get("CEC_QML_FILE", QML_VOLUME)
+        if os.environ.get("CEC_QML_VIEW_FILE"):
+            self.qml_view = os.environ["CEC_QML_VIEW_FILE"]
+        elif os.environ.get("QML_VIEWS"):
+            self.qml_view = os.path.join(os.environ["QML_VIEWS"], "StarfishVolumeView.qml")
+        elif os.environ.get("CEC_QML_FILE"):
+            qml_dir = os.path.dirname(self.qml)
+            base_dir = os.path.dirname(qml_dir) if os.path.basename(qml_dir) == "volume" else qml_dir
+            self.qml_view = os.path.join(base_dir, "StarfishVolumeView.qml")
+        else:
+            self.qml_view = QML_VIEW
         self.cv = threading.Condition()
+        self._stop = stop if stop is not None else threading.Event()
+        self._proc = None
+        self._thread = None
+        self._revert_thread = None
+        self._just_activated = False
         self.tv_volume = self.tv_mute = None
         self.skipped = None           # значение, не выставленное из-за mute ТВ (выставить после unmute)
         self.pending = None
@@ -491,29 +684,78 @@ class NativeSink(object):
         if not dry_run:
             t = threading.Thread(target=self._worker, name="native")
             t.daemon = True
+            self._thread = t
             t.start()
+
+    def _set_proc(self, proc, match=None):
+        if proc is not None or self._proc is match:
+            self._proc = proc
+
+    def close(self, timeout=1.5, revert_timeout=None):
+        with self.cv:
+            self._stop.set()
+            self.pending = None
+            proc = self._proc
+            rev = self._revert_thread
+            self.cv.notify_all()
+        _terminate_proc(proc)
+        t = self._thread
+        if t is not None and t is not threading.current_thread():
+            t.join(timeout)
+        if rev is not None and rev.is_alive() and rev is not threading.current_thread():
+            rt = timeout if revert_timeout is None else revert_timeout
+            if rt > 0:
+                rev.join(rt)
+
+    def is_disabled(self):
+        with self.cv:
+            return self.disabled is not None
+
+    def take_activated(self):
+        with self.cv:
+            val, self._just_activated = self._just_activated, False
+            return val
 
     def patch_mounted(self):
         try:
             with open(self.mounts) as f:
-                if (" %s " % self.qml) not in f.read():
-                    return False
+                mounts = f.read()
+            if (" %s " % self.qml) not in mounts or (" %s " % self.qml_view) not in mounts:
+                return False
             with open(self.qml) as f:
-                return "shownVolume" in f.read()
+                vol_qml = f.read()
+            if QML_MARK not in vol_qml or "shownVolume" not in vol_qml:
+                return False
+            with open(self.qml_view) as f:
+                view_qml = f.read()
+            return QML_MARK in view_qml and "volume.shownVolume" in view_qml
         except OSError:
             return False
 
-    def refresh(self):
-        """Check whether the QML patch is mounted (at most once every 5 s); log state transitions."""
+    def refresh_transition(self, force=False):
+        """Check whether the QML patch is mounted (at most once every 5 s unless force=True).
+        Returns (mounted_now, became_mounted)."""
         with self.cv:
             now = self.clock()
-            if now - self._checked >= NATIVE_RECHECK:
-                self._checked = now
-                was, self._active = self._active, self.patch_mounted()
-                if self._active != was:
-                    log("native OSD patch %s" % ("active: values go to the system indicator" if self._active
-                                                 else "not active: overlay fallback"))
-            return self._active
+            if not force and now - self._checked < NATIVE_RECHECK:
+                return self._active, False
+            self._checked = now
+            was, self._active = self._active, self.patch_mounted()
+            became = self._active and not was
+            if self._active != was:
+                if became:
+                    self._just_activated = True
+                else:
+                    self._just_activated = False
+                    self.skipped = None
+                log("native OSD patch %s" % ("active: values go to the system indicator" if self._active
+                                             else ("not active: overlay fallback" if self.overlay_fallback
+                                                   else "not active (overlay fallback disabled)")))
+            return self._active, became
+
+    def refresh(self, force=False):
+        """Check whether the QML patch is mounted (at most once every 5 s unless force=True); log state transitions."""
+        return self.refresh_transition(force=force)[0]
 
     def active(self):
         """True if QML patch is mounted, safeguards did not trip, and TV state (getVolume) is known."""
@@ -523,7 +765,9 @@ class NativeSink(object):
             if self.tv_mute is None:
                 if not self.unknown_said:
                     self.unknown_said = True
-                    log("native: TV volume state (getVolume) not known yet - overlay until it is")
+                    log("native: TV volume state (getVolume) not known yet - overlay until it is"
+                        if self.overlay_fallback
+                        else "native: TV volume state (getVolume) not known yet (waiting)")
                 return False
             return True
 
@@ -568,7 +812,7 @@ class NativeSink(object):
             self._queue(value, why)
 
     def _queue(self, value, why):     # вызывается под self.cv
-        if self.disabled is not None:
+        if self.disabled is not None or self._stop.is_set():
             return
         if self.dry_run:
             self._begin_set()
@@ -585,9 +829,9 @@ class NativeSink(object):
     def _worker(self):
         while True:
             with self.cv:
-                while self.pending is None and self.disabled is None:
+                while self.pending is None and self.disabled is None and not self._stop.is_set():
                     self.cv.wait()
-                if self.disabled is not None:
+                if self.disabled is not None or self._stop.is_set():
                     self.pending = None
                     return
                 (value, why), self.pending = self.pending, None
@@ -595,11 +839,13 @@ class NativeSink(object):
                 self.set_start = t0 = self.clock()
             payload = json.dumps({"volume": value}, separators=(",", ":"))
             try:
-                r = subprocess.run([self.luna, "-n", "1", AUDIO_SET_VOLUME, payload], stdin=subprocess.DEVNULL,
-                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=self.timeout)
-                out = r.stdout.decode("utf-8", "replace")
-                if r.returncode != 0 or luna_rejected(out):
-                    log("setVolume rejected: " + (out.strip()[:300] or ("exit %d" % r.returncode)))
+                res = _run_cancellable([self.luna, "-n", "1", AUDIO_SET_VOLUME, payload],
+                                       self.timeout, self.cv, self._stop, self._set_proc)
+                if res is None or self._stop.is_set():
+                    return
+                rc, out = res
+                if rc != 0 or luna_rejected(out):
+                    log("setVolume rejected: " + (out.strip()[:300] or ("exit %d" % rc)))
                     with self.cv:
                         self.rejects += 1
                         if self.rejects >= REJECT_STREAK and self.disabled is None:
@@ -613,7 +859,7 @@ class NativeSink(object):
                 log("setVolume timed out")
             except OSError as e:
                 log("luna-send failed: %s" % e)
-                time.sleep(1)
+                self._stop.wait(1.0)
             finally:
                 with self.cv:
                     self.set_done = self.clock()
@@ -646,21 +892,34 @@ class NativeSink(object):
         self.pending = None
         self.skipped = None
         self.cv.notify_all()
-        log("native sync OFF: %s - original indicator restored, overlay from now on "
-            "(retry: earcng.sh <TV> ui native)" % reason)
+        log("native sync OFF: %s - original indicator restored, %s "
+            "(retry: earcng.sh <TV> ui native)" % (reason, "overlay from now on" if self.overlay_fallback
+                                                   else "overlay fallback disabled"))
         if not self.dry_run:
             t = threading.Thread(target=self._revert, name="native-revert")
             t.daemon = True
+            self._revert_thread = t
             t.start()
 
     def _revert(self):
+        proc = None
         try:
             os.makedirs(self.home, exist_ok=True)
             with open(os.path.join(self.home, "no-native"), "a"):
                 pass
-            r = subprocess.run(["sh", os.path.join(self.home, "native-osd.sh"), "revert"], stdin=subprocess.DEVNULL,
-                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
-            log("native-osd.sh revert: " + r.stdout.decode("utf-8", "replace").strip()[:200])
+            proc = subprocess.Popen(["sh", os.path.join(self.home, "native-osd.sh"), "revert"],
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    start_new_session=True)
+            out, _ = proc.communicate(timeout=120)
+            log("native-osd.sh revert: " + out.decode("utf-8", "replace").strip()[:200])
+        except subprocess.TimeoutExpired as e:
+            if hasattr(os, "killpg"):
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+            _terminate_proc(proc, grace=0.0, close_stdout=True)
+            log("native-osd.sh revert failed: %s" % e)
         except (OSError, subprocess.SubprocessError) as e:
             log("native-osd.sh revert failed: %s" % e)
 
@@ -701,13 +960,15 @@ def load_libc():
 
 
 def _load_prctl():
-    try:
-        fn = ctypes.CDLL("libc.so.6").prctl
-        fn.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
-        fn.restype = ctypes.c_int
-        return fn
-    except (OSError, AttributeError):
-        return None
+    for name in ("libc.so.6", None):
+        try:
+            fn = ctypes.CDLL(name).prctl
+            fn.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+            fn.restype = ctypes.c_int
+            return fn
+        except (OSError, AttributeError):
+            pass
+    return None
 
 
 _LIBC = load_libc()
@@ -766,7 +1027,13 @@ class LogFollower(object):
                 if st.st_ino != ino or st.st_size < f.tell():
                     return                                    # ротация или усечение
                 if ifd >= 0:
-                    if select.select([ifd], [], [], self.poll)[0]:
+                    try:
+                        ready = select.select([ifd], [], [], self.poll)[0]
+                    except OSError as e:
+                        if e.errno == errno.EINTR:
+                            continue
+                        raise
+                    if ready:
                         try:
                             os.read(ifd, 4096)
                         except OSError:
@@ -783,30 +1050,60 @@ class KeyState(object):
     def __init__(self, clock=time.monotonic):
         self.lock = threading.Lock()
         self.clock = clock
-        self.held, self.down_at, self.seen_at, self.up_at, self.devices = False, 0.0, 0.0, 0.0, 0
+        self.active = {}          # (fd, code) -> [down_at, seen_at]
+        self.down_at, self.seen_at, self.up_at, self.devices = 0.0, 0.0, 0.0, 0
+
+    @property
+    def held(self):
+        return bool(self.active)
+
+    def _sync_times(self):        # called under self.lock
+        if self.active:
+            self.down_at = min(v[0] for v in self.active.values())
+            self.seen_at = max(v[1] for v in self.active.values())
 
     def _expire(self, now):
-        if self.held and now - self.seen_at > KEY_HOLD_MAX:
-            self.held, self.up_at = False, self.seen_at + KEY_HOLD_MAX
+        expired = [k for k, v in self.active.items() if now - v[1] > KEY_HOLD_MAX]
+        for k in expired:
+            seen = self.active.pop(k)[1]
+            self.up_at = max(self.up_at, seen + KEY_HOLD_MAX)
+        self._sync_times()
 
-    def set(self, down):
+    def set(self, down, key=(None, None)):
         with self.lock:
             now = self.clock()
+            self._expire(now)
             if down:
-                self.held, self.down_at, self.seen_at = True, now, now
-            else:
-                self.held, self.up_at = False, now
+                self.active[key] = [now, now]
+            elif self.active.pop(key, None) is not None or not self.active:
+                self.up_at = now
+            self._sync_times()
 
-    def touch(self):
+    def touch(self, key=(None, None)):
         """Extend stuck-hold expiry on evdev autorepeat (val == 2) without shifting down_at."""
         with self.lock:
-            if self.held:
-                self.seen_at = self.clock()
+            now = self.clock()
+            self._expire(now)
+            entry = self.active.get(key)
+            if entry is not None:
+                entry[1] = now
+                self._sync_times()
+
+    def release_fd(self, fd):
+        with self.lock:
+            now = self.clock()
+            self._expire(now)
+            removed = [k for k in self.active if k[0] == fd]
+            if removed:
+                for k in removed:
+                    self.active.pop(k, None)
+                self.up_at = now
+                self._sync_times()
 
     def snapshot(self):
         with self.lock:
             self._expire(self.clock())
-            return self.held, self.down_at, self.devices
+            return bool(self.active), self.down_at, self.devices
 
     def idle_for(self, now):
         """Seconds since last physical volume key activity; None when no input device is open."""
@@ -814,7 +1111,7 @@ class KeyState(object):
             if self.devices == 0:
                 return None
             self._expire(now)
-            return 0.0 if self.held else now - max(self.down_at, self.seen_at, self.up_at)
+            return 0.0 if self.active else now - max(self.down_at, self.seen_at, self.up_at)
 
 
 def input_names():
@@ -854,11 +1151,13 @@ def open_volume_input(path, names):
 def sync_volume_inputs(fds, paths):
     """Обновить открытые event-устройства без закрытия уже работающих (не теряем нажатия при rescan)."""
     current = set(glob.glob("/dev/input/event*"))
+    removed = []
     for path in list(paths):
         if path not in current:
             fd = paths.pop(path)
             fds.pop(fd, None)
             os.close(fd)
+            removed.append(fd)
     new_paths = sorted(current - set(paths))
     if new_paths:
         names = input_names()
@@ -868,6 +1167,7 @@ def sync_volume_inputs(fds, paths):
                 fd, label = res
                 fds[fd] = (path, label)
                 paths[path] = fd
+    return removed
 
 
 class InputWatcher(object):
@@ -880,7 +1180,9 @@ class InputWatcher(object):
             while not stop.is_set():
                 now = time.monotonic()
                 if now >= rescan_at:                 # Magic Remote may connect after boot or standby wake
-                    sync_volume_inputs(fds, paths)
+                    removed = sync_volume_inputs(fds, paths)
+                    for rfd in removed:
+                        self.keys.release_fd(rfd)
                     with self.keys.lock:
                         self.keys.devices = len(fds)
                     names = sorted(label for _, label in fds.values())
@@ -891,35 +1193,50 @@ class InputWatcher(object):
                 if not fds:
                     stop.wait(max(0.5, min(1.0, rescan_at - now)))
                     continue
-                for fd in select.select(list(fds), [], [], 1.0)[0]:
+                try:
+                    ready = select.select(list(fds), [], [], 1.0)[0]
+                except OSError as e:
+                    if e.errno == errno.EINTR:
+                        continue
+                    raise
+                for fd in ready:
                     try:
                         raw = os.read(fd, INPUT_EVENT.size * 32)
-                    except OSError:
+                    except OSError as e:
+                        if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+                            continue
                         raw = b""
                     if not raw:
                         info = fds.pop(fd, None)
                         if info is not None:
                             paths.pop(info[0], None)
+                        self.keys.release_fd(fd)
+                        with self.keys.lock:
+                            self.keys.devices = len(fds)
                         os.close(fd)
                         rescan_at = 0.0                  # device vanished or closed
                         continue
-                    self.events(raw)
+                    self.events(raw, fd=fd)
         finally:
-            for fd in fds:
+            for fd in list(fds):
+                self.keys.release_fd(fd)
                 os.close(fd)
+            with self.keys.lock:
+                self.keys.devices = 0
 
-    def events(self, raw):
+    def events(self, raw, fd=None):
         for i in range(0, len(raw) - INPUT_EVENT.size + 1, INPUT_EVENT.size):
             _, _, typ, code, val = INPUT_EVENT.unpack_from(raw, i)
             if typ != EV_KEY:
                 continue
             if code in (KEY_VOLUMEUP, KEY_VOLUMEDOWN):
+                key = (fd, code)
                 if val in (0, 1):
-                    self.keys.set(val == 1)
+                    self.keys.set(val == 1, key=key)
                     if val == 1:
                         self.hub.on_key("up" if code == KEY_VOLUMEUP else "down", "remote")
                 elif val == 2:                           # autorepeat keeps long hold alive
-                    self.keys.touch()
+                    self.keys.touch(key=key)
             elif code == KEY_MUTE and val == 1:
                 self.hub.on_key("mute", "remote")
 
@@ -1016,7 +1333,13 @@ class CecBus(object):
         msg = bytearray(CEC_MSG.pack(0, 0, len(data), 0, 0, 0, data, 0, 0, 0, 0, 0, 0, 0))
         try:
             fcntl.ioctl(tx, CEC_TRANSMIT, msg)
-            dbg("cec tx %s" % hexs(data))
+            tx_status = CEC_MSG.unpack(bytes(msg))[9]
+            if tx_status and not (tx_status & CEC_TX_STATUS_OK):
+                dbg("cec tx %s failed status (tx_status=0x%02X)" % (hexs(data), tx_status))
+            elif tx_status:
+                dbg("cec tx %s (tx_status=0x%02X)" % (hexs(data), tx_status))
+            else:
+                dbg("cec tx %s" % hexs(data))
         except OSError as e:
             log("cec tx %s failed: %s" % (hexs(data), e))
 
@@ -1031,15 +1354,27 @@ class CecBus(object):
                 if tx is not None and self.cfg.final_query:
                     guard.query_due = time.monotonic() + self.cfg.query_delay
             busy = guard.open_press or guard.query_due is not None
-            if select.select([mon], [], [], 0.02 if busy else 1.0)[0]:
+            try:
+                ready = select.select([mon], [], [], 0.02 if busy else 1.0)[0]
+            except OSError as e:
+                if e.errno == errno.EINTR:
+                    continue
+                raise
+            if ready:
                 for _ in range(16):
                     try:
                         fcntl.ioctl(mon, CEC_RECEIVE, buf)
                     except OSError as e:
-                        if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                        if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
                             break
                         raise
                     msg = CEC_MSG.unpack(bytes(buf))
+                    rx_status, tx_status = msg[8], msg[9]
+                    if ((tx_status and not (tx_status & CEC_TX_STATUS_OK))
+                            or (rx_status and not (rx_status & CEC_RX_STATUS_OK))):
+                        dbg("cec rx ignored: rx_status=0x%02X tx_status=0x%02X frame=%s"
+                            % (rx_status, tx_status, hexs(msg[6][:min(16, msg[2])])))
+                        continue
                     ev = classify(msg[6][:min(16, msg[2])])
                     if ev is None:
                         continue
@@ -1148,7 +1483,13 @@ class AudioSubscriber(object):
         buf = b""
         try:
             while not stop.is_set():
-                if not select.select([master], [], [], 0.5)[0]:
+                try:
+                    ready = select.select([master], [], [], 0.5)[0]
+                except OSError as e:
+                    if e.errno == errno.EINTR:
+                        continue
+                    raise
+                if not ready:
                     continue
                 try:
                     data = os.read(master, 4096)
@@ -1197,12 +1538,28 @@ class AudioSubscriber(object):
 
 
 # --- громкость ARC от eim-сервиса (--arc-source auto|eim) ---------------------
-def eim_query(luna=None, timeout=EIM_TIMEOUT):
+def eim_query(luna=None, timeout=EIM_TIMEOUT, stop=None):
     """Один вызов getArcVolume. stdin - /dev/null: из канала luna-send на ТВ ничего не выводит."""
     luna = luna or shutil.which("luna-send") or "/usr/bin/luna-send"
-    r = subprocess.run([luna, "-n", "1", EIM_GET_ARC_VOLUME, "{}"], stdin=subprocess.DEVNULL,
-                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
-    return r.stdout.decode("utf-8", "replace")
+    proc = subprocess.Popen([luna, "-n", "1", EIM_GET_ARC_VOLUME, "{}"], stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, preexec_fn=die_with_parent)
+    deadline = time.monotonic() + timeout
+    while True:
+        if stop is not None and stop.is_set():
+            _terminate_proc(proc, close_stdout=True)
+            return ""
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            _terminate_proc(proc, grace=0.0, close_stdout=True)
+            raise subprocess.TimeoutExpired(proc.args, timeout)
+        wait_for = min(0.05, rem) if stop is not None else rem
+        try:
+            out, _ = proc.communicate(timeout=wait_for)
+            return out.decode("utf-8", "replace")
+        except subprocess.TimeoutExpired:
+            if stop is None or time.monotonic() >= deadline:
+                _terminate_proc(proc, grace=0.0, close_stdout=True)
+                raise subprocess.TimeoutExpired(proc.args, timeout)
 
 
 def probe_eim(query=eim_query):
@@ -1235,24 +1592,46 @@ class EimPoller(object):
         self.changed_at = -1e9
         self.last = None
         self.fails, self.error = 0, ""
+        self._last_bus_key_seq = 0
+        self.bus_wait_since = None
+        self.pause_reason = None
+        self._stop = None
 
     def takes_reports(self):
         return self.cfg.arc_source == "eim" or self.delivering
 
-    def wanted(self, now):
-        if not self.hub.output_ok:
+    def _wanted(self, now, output_ok, key_seq):
+        bus = self.bus
+        if not output_ok:
+            self.bus_wait_since = None
+            self._last_bus_key_seq = key_seq
             return False
         if self.cfg.arc_source == "eim":
             return True
-        bus = self.bus
         if bus is None:
             return True
+        if bus.sees_reports:
+            self.bus_wait_since = None
+            self._last_bus_key_seq = key_seq
+            return False
         if now - self.started < EIM_GRACE:
             return False
         if not bus.running:
             return True
-        key_at = self.hub.key_at
-        return not bus.sees_reports and key_at > self.started and now - key_at >= EIM_BUS_WAIT
+        if self.bus_wait_since is None:
+            self.bus_wait_since = self.hub.first_key_after(self._last_bus_key_seq, self.started)
+        return self.bus_wait_since is not None and now - self.bus_wait_since >= EIM_BUS_WAIT
+
+    def wanted(self, now):
+        output_ok, _key_at, _mute_key_at, key_seq = self.hub.eim_state()
+        return self._wanted(now, output_ok, key_seq)
+
+    def _pause_reason(self, output_ok):
+        if not output_ok:
+            return "non-ARC sound output"
+        if self.cfg.arc_source != "eim" and self.bus is not None and self.bus.sees_reports:
+            return "CEC 50:7A"
+        return None
 
     def reason(self):
         if self.cfg.arc_source == "eim":
@@ -1268,22 +1647,37 @@ class EimPoller(object):
         now = self.clock()
         if self.started is None:
             self.started = now
-        want = self.wanted(now)
-        if want != self.active:
-            self.active = want
-            log("arc source: eim getArcVolume (%s)" % self.reason() if want
-                else "arc source: CEC 50:7A (eim polling paused)")
-        if not want:
+        output_ok, key_at, mute_key_at, key_seq = self.hub.eim_state()
+        want = self._wanted(now, output_ok, key_seq)
+        if want:
+            if not self.active or self.pause_reason is not None:
+                self.active = True
+                self.pause_reason = None
+                log("arc source: eim getArcVolume (%s)" % self.reason())
+        else:
             self.delivering = False
+            reason = self._pause_reason(output_ok)
+            if self.active and reason is not None:
+                self.active = False
+                self.pause_reason = reason
+                if reason == "CEC 50:7A":
+                    log("arc source: CEC 50:7A (eim polling paused)")
+                else:
+                    log("arc source: eim polling paused (non-ARC sound output)")
             return EIM_IDLE
         try:
-            text = self.query()
+            text = eim_query(stop=self._stop) if self.query is eim_query else self.query()
+            if self._stop is not None and self._stop.is_set():
+                return EIM_IDLE
             got = parse_arc_volume(text)
             if got is None:
                 self.error = short_reply(text)
         except (OSError, subprocess.SubprocessError) as e:
+            if self._stop is not None and self._stop.is_set():
+                return EIM_IDLE
             got, self.error = None, str(e)
         now = self.clock()
+        output_ok, key_at, mute_key_at, key_seq = self.hub.eim_state()
         if got is None:
             self.fails += 1
             self.delivering = False
@@ -1293,17 +1687,19 @@ class EimPoller(object):
                 raise Unavailable("getArcVolume unavailable (%s)" % self.error)
         else:
             self.fails = 0
-            if self.wanted(now):                       # шина могла заговорить, пока шёл запрос
+            if self._wanted(now, output_ok, key_seq):  # шина могла заговорить, пока шёл запрос
                 self.delivering = True
                 if got != self.last:
                     self.changed_at = now
                     self.last = got
                 self.hub.on_level(got[0], got[1], "eim")
-        recent = max(self.hub.key_at, self.changed_at)
+        recent = max(key_at, mute_key_at, self.changed_at)
         return EIM_FAST if now - recent < EIM_FAST_FOR else EIM_IDLE
 
     def __call__(self, stop):
+        self._stop = stop
         self.started, self.fails = None, 0
+        self.bus_wait_since = None
         try:
             while not stop.is_set():
                 self.wake.clear()
@@ -1312,6 +1708,7 @@ class EimPoller(object):
                     break
                 self.wake.wait(pause)
         finally:
+            self._stop = None
             self.delivering = False      # active stays set so 60 s retry does not spam the log
 
 
@@ -1350,7 +1747,7 @@ def stamp(line):
     if not m:
         return None
     y, mo, d, h, mi, s = m.groups()
-    return ((int(d) * 24 + int(h)) * 60 + int(mi)) * 60 + float(s)
+    return calendar.timegm((int(y), int(mo), int(d), int(h), int(mi), 0, 0, 0, 0)) + float(s)
 
 
 def replay(args, sink):
@@ -1406,6 +1803,8 @@ def build_parser():
     a("--ui", choices=("overlay", "native"), default="overlay",
       help="native: value into the system volume indicator (needs native-osd.sh QML patch, webOS <= 10.x; "
            "overlay is used while the patch is not active)")
+    a("--no-overlay-fallback", dest="overlay_fallback", action="store_false",
+      help="in --ui native, never launch the overlay app while the QML patch is inactive")
     a("--no-prelaunch", dest="prelaunch", action="store_false", help="open overlay only on soundbar reports")
     a("--key-window", type=float, default=3.0)
     a("--visible-ms", type=int, default=1500,
@@ -1481,9 +1880,9 @@ def main(argv=None):
         extra["variant"] = args.variant
     if args.position:
         extra["pos"] = args.position
-    native = NativeSink(dry_run=args.dry_run) if args.ui == "native" else None
-    hub = Hub(Publisher(args.app_id, extra, dry_run=args.dry_run), args, native=native)
     if args.replay:
+        native = NativeSink(dry_run=True, overlay_fallback=args.overlay_fallback) if args.ui == "native" else None
+        hub = Hub(Publisher(args.app_id, extra, dry_run=True), args, native=native)
         return replay(args, LineSink(hub))
     lock_fd = None
     if args.pidfile:
@@ -1494,8 +1893,25 @@ def main(argv=None):
             log("already running, exit")
             return 0
     stop = threading.Event()
+    wake = threading.Event()
+    recheck_native = threading.Event()
+    native = (NativeSink(dry_run=args.dry_run, overlay_fallback=args.overlay_fallback, stop=stop)
+              if args.ui == "native" else None)
+    pub = Publisher(args.app_id, extra, dry_run=args.dry_run, stop=stop)
+    hub = Hub(pub, args, native=native)
+
+    def _on_stop(*_):
+        stop.set()
+        wake.set()
+
+    def _on_usr1(*_):
+        recheck_native.set()
+        wake.set()
+
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        signal.signal(sig, lambda *_: stop.set())
+        signal.signal(sig, _on_stop)
+    if hasattr(signal, "SIGUSR1"):
+        signal.signal(signal.SIGUSR1, _on_usr1)
     threads = []
     eim = None
     try:
@@ -1504,13 +1920,16 @@ def main(argv=None):
         log("cec_volume_bridge %s start (pid %d, python %s, app %s)"
             % (VERSION, os.getpid(), sys.version.split()[0], args.app_id))
         log("config: ui=%s scale=%g max=%d offset=%+d variant=%s position=%s visible=%dms fade=%dms keepalive=%gs "
-            "outputs=%s tap-guard=%s arc-source=%s%s"
+            "outputs=%s tap-guard=%s arc-source=%s%s%s"
             % (args.ui, args.scale, args.max, args.offset, args.variant or "badge", args.position or "center-right",
                args.visible_ms, args.fade_ms, args.keepalive,
                "any" if args.any_output else (args.outputs or "*arc*"), "on" if args.tap_guard else "off",
-               args.arc_source, " DRY-RUN" if args.dry_run else ""))
+               args.arc_source, "" if args.overlay_fallback else " overlay-fallback=off",
+               " DRY-RUN" if args.dry_run else ""))
         if native is not None and not native.refresh():       # refresh() itself logs "native OSD patch active"
-            log("ui native: QML patch not active (yet) - overlay until native-osd.sh apply succeeds")
+            log("ui native: QML patch not active (yet) - %s" % (
+                "overlay until native-osd.sh apply succeeds" if args.overlay_fallback
+                else "waiting for native-osd.sh apply (overlay fallback disabled)"))
         keys, bus = KeyState(), None
         if args.use_bus:
             bus = CecBus(args, hub, keys)
@@ -1525,14 +1944,25 @@ def main(argv=None):
         threads.append(spawn("cec-log", LogFollower(args.cec_log, LineSink(hub, bus, eim)), stop))
         deadline = time.monotonic() + args.exit_after if args.exit_after > 0 else None
         while not stop.is_set():
+            wake.clear()
+            if stop.is_set():
+                break
+            force = recheck_native.is_set()
+            if force:
+                recheck_native.clear()
+            hub.check_native(force=force)
             if deadline is not None and time.monotonic() >= deadline:
                 log("exit-after %gs reached" % args.exit_after)
                 break
-            stop.wait(0.2 if deadline is not None else 1.0)
+            wake.wait(0.2 if deadline is not None else 1.0)
     finally:
         stop.set()
+        wake.set()
         if eim is not None:
             eim.wake.set()
+        pub.close(timeout=1.5)
+        if native is not None:
+            native.close(timeout=1.5, revert_timeout=30.0)
         join_end = time.monotonic() + 1.5
         for t in threads:
             rem = join_end - time.monotonic()

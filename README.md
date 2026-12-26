@@ -192,12 +192,16 @@ Safeguards:
   the same after 3 `setVolume` rejections in a row;
 * trk501 is active or the QML files are already mounted by someone else: hands off.
 
-At boot the `95-cec-volume-bridge` hook runs `native-osd.sh apply --defer` in the background. If the TV is on the
+At boot the `48-cec-volume-bridge` hook runs `native-osd.sh apply --defer` in the background. If the TV is on the
 home screen or launcher, the patch is applied right away; if a user app or HDMI input (e.g. a console on `hdmi3`) is
 already active, `surface-manager` is **not** restarted so your app/HDMI input is never kicked back to the desktop —
 the overlay shows real volume meanwhile, and the QML patch is applied automatically once you return to the home
-screen / launcher (idle for 10 s) or enter standby. If a foreground app/HDMI input was active during an explicit
-`apply`/`revert`, `native-osd.sh` restores it via `applicationManager/launch` afterwards (never while in standby).
+screen / launcher (idle for 10 s) or enter standby. If you only use `ui native` and never want the overlay to appear
+while waiting for the patch, pass `--no-overlay-fallback` (`earcng.sh <TV> args --no-overlay-fallback`). If a
+foreground app/HDMI input was active during an explicit `apply`/`revert`, `native-osd.sh` restores it via
+`applicationManager/launch` afterwards (never while in standby). Right after `native-osd.sh apply` (or `revert`)
+completes, it notifies the bridge via `SIGUSR1` for immediate patch re-check and baseline volume sync (without
+waiting up to 5 s).
 
 ---
 
@@ -209,7 +213,7 @@ screen / launcher (idle for 10 s) or enter standby. If a foreground app/HDMI inp
      │ /dev/input/event*  │ /var/log/cecmessages (in batches)  │ 50:7A:xx  <Report Audio Status>
      │ (read-only)        │ /dev/cec0 (MONITOR, real time)    ◄┘ (bit7 = mute, 0..100)
      ▼                    ▼
- ┌────────────── cec_volume_bridge.py (root, init.d hook 95-cec-volume-bridge) ─────────────┐
+ ┌────────────── cec_volume_bridge.py (root, init.d hook 48-cec-volume-bridge) ─────────────┐
  │ InputWatcher  Vol± pressed/released (evdev, no grab)                                     │
  │ CecBus        /dev/cec0 monitor + 05:45 "tap guard" + 05:71 final query                  │
  │ LogFollower   inotify on /var/log/cecmessages (fallback, rotation/truncation)            │
@@ -239,7 +243,7 @@ cold boot:
 | Power transition | Autostart mechanism | Observed timing & behavior |
 |------------------|---------------------|----------------------------|
 | **Warm wake** (Quick Start+ ON / Active Standby → Active) | Daemon and QML bind-mounts stay resident in memory during Active Standby | **Immediate (0 s delay)**, no UI restart. Verified on LG OLED65M59LA (webOS 10.3.0) with remote standby and Wake-on-LAN |
-| **Cold boot** (full power-on, reboot, unplug, or Quick Start+ OFF) | Homebrew Channel `init.d` hook `/var/lib/webosbrew/init.d/95-cec-volume-bridge` | Starts **34–39 s after boot** (verified on OLED65M59LA, Homebrew Channel 0.7.3). In `ui native`, the hook runs `native-osd.sh apply --defer`: if an app or HDMI input (e.g. PS5) is already active, `surface-manager` is **not** restarted (overlay runs seamlessly meanwhile) and the patch waits until you return to the home screen / launcher (10 s idle) or enter standby |
+| **Cold boot** (full power-on, reboot, unplug, or Quick Start+ OFF) | Homebrew Channel `init.d` hook `/var/lib/webosbrew/init.d/48-cec-volume-bridge` | Starts earlier in `init.d` (before slow `50-*` hooks; previously `95-cec-volume-bridge` started 34–39 s after boot on OLED65M59LA). In `ui native`, the hook runs `native-osd.sh apply --defer`: if an app or HDMI input (e.g. PS5) is already active, `surface-manager` is **not** restarted (overlay runs meanwhile unless `--no-overlay-fallback` is set) and the patch waits until you return to the home screen / launcher (10 s idle) or enter standby |
 | **Non-rooted webOS TV** | Not supported | Standard third-party webOS apps have no public boot-autostart API and cannot access `/dev/cec*`, `/dev/input/event*`, `/var/log/cecmessages`, or system QML |
 
 ### Requirements & Tradeoffs
@@ -266,7 +270,7 @@ cold boot:
 ```
 backend/cec_volume_bridge.py   backend (Python 3.6+, stdlib only); --probe, --print-config, --replay
 backend/native-osd.sh          QML patch of the system indicator: check|apply|revert|status (POSIX sh)
-backend/95-cec-volume-bridge   Homebrew Channel init.d hook (POSIX sh)
+backend/48-cec-volume-bridge   Homebrew Channel init.d hook (POSIX sh)
 backend/remote-setup.sh        on the TV: install|enable|disable|restart|status|log|args|ui|switch|uninstall
 backend/ipk.py                 builds the app package (IPK) on the TV, like ares-package (Python stdlib);
                                the package carries backend/ (Install / Update on the settings screen)
@@ -354,7 +358,7 @@ In `ui native` the same value goes into the TV counter.
    with `appInstallService` (like `ares-install`) to
    `/media/developer/apps/usr/palm/applications/com.github.emoorpheus.earcng`. If the TV refuses, nothing else
    is changed and the reason is printed;
-3. copies the backend to `/home/root/cec-volume/` and the hook to `/var/lib/webosbrew/init.d/95-cec-volume-bridge`;
+3. copies the backend to `/home/root/cec-volume/` and the hook to `/var/lib/webosbrew/init.d/48-cec-volume-bridge` (removing any legacy `95-cec-volume-bridge`);
 4. if Nikolay1243's eARC Volume Overlay is installed: removes its `91-earc-volume-overlay` hook and stops its
    `watcher.js`, which shows the TV's key-press counter (a second indicator). eArcNG does not need that app, it can
    be removed in the Homebrew Channel;
@@ -428,8 +432,9 @@ the [settings screen](#settings-screen).
 ```
 
 Flags are validated before writing (`--print-config`). Typos, abbreviations such as `--off`, daemon-breaking flags
-(`--ui`, `--pidfile`, `--log-file`, `--help`, `--version`, `--probe`, `--print-config`, `--replay`, `--exit-after`),
-and arguments containing spaces/newlines are rejected while `args` stays unchanged. If `args` was broken by hand,
+(`--ui`, `--app-id`, `--pidfile`, `--log-file`, `--help`, `--version`, `--probe`, `--print-config`, `--replay`,
+`--exit-after`), empty arguments, and arguments containing spaces, newlines, or control characters are rejected
+while `args` stays unchanged. If `args` was broken by hand,
 `status` shows `stopped` and the error text from `/tmp/cec-volume-bridge.err`. Without a restart,
 `echo -1 > /home/root/cec-volume/offset` and `touch /home/root/cec-volume/no-tap` (disables `05:45`) take effect.
 
@@ -445,6 +450,7 @@ and arguments containing spaces/newlines are rejected while `args` stays unchang
 | `--no-tap-guard`, `--hold 0.35`, `--tap-grace` | fast-tap guard |
 | `--no-final-query`, `--query-delay 0.6` | final `05:71` after a series |
 | `--no-prelaunch` | open the window only on a 7A report, not early on key press |
+| `--no-overlay-fallback` | in `--ui native`, never launch the overlay app while the QML patch is inactive; volume is tracked silently and sent via `setVolume` once the patch activates |
 | `--no-cec-device` / `--cec-dev /dev/cec1` | log only / another device |
 | `--arc-source auto\|cec\|eim` | volume source (1.1.0): `auto` (default) = CEC `50:7A`, the TV's `eim/getArcVolume` only while the bus brings none; `cec` = never ask the TV; `eim` = values only from `getArcVolume` (key presses, tap guard and `05:71` stay) |
 | `--no-input`, `--no-audio`, `--debug` | don't read the remote / no `getVolume` (then no `ui native` either) / verbose log |
@@ -483,8 +489,10 @@ fills.
 * The ring shows the bridge state: colored = running (the line below tells where the number is shown: system
   indicator or overlay), grey = disabled or not installed yet (with **Install**), red = stopped, or not installed
   and the app has no backend to install, spinning = a command is running.
-* **Disable** / **Enable** (`remote-setup.sh disable|enable`) is one button, its label follows the state; it is
-  inactive while a command runs. **Test** plays a short OSD demo and returns to the screen.
+* **Disable** / **Enable** (`remote-setup.sh disable|enable`) is one button, its label follows the state; in
+  `error` / `unknown` states (or `missing` without a bundled backend), it becomes **Retry** and safely re-reads
+  `status` instead of running `enable`. It is inactive while a command runs. **Test** plays a short OSD demo and
+  returns to the screen (pressing **Back** or `Esc` interrupts the demo and returns immediately).
 * Details (the last bridge error, a Homebrew Channel error) appear under the buttons only when something is
   wrong; the full status: `./tools/earcng.sh root@TV status`. Known Homebrew Channel errors get a plain hint
   first (1.1.0): root access refused ("check Root status in Homebrew Channel settings"), not run as root, Homebrew
@@ -493,7 +501,10 @@ fills.
   backend is not installed and the app package carries one; **Update** appears next to Test when the app brings
   another backend (see [Install from Homebrew Channel](#install-from-homebrew-channel-110)).
 * **Volume indicator: System / Overlay** (webOS ≤ 10.x, only while the bridge is running and the firmware has the
-  QML compositor): the highlighted button is the current mode. Pressing the other one asks to press again (the TV
+  QML compositor): the highlighted button is the current mode. When a deferred QML patch is waiting, the status
+  reads `system indicator · waiting for home screen or standby` with **System** selected: pressing **System**
+  twice applies immediately, while pressing **Overlay** twice cancels deferral and switches back to the overlay.
+  Pressing the other button asks to press again (the TV
   interface restarts and closes open apps, a custom launcher too; the screen may go black for ~15 s), the second
   press switches (`remote-setup.sh switch native|overlay`, in the background). The screen shows "Switching…" and
   checks again every 3 s; the restart closes this app too. When the TV interface is back, the settings screen
@@ -503,7 +514,7 @@ fills.
   stays).
 * At the bottom: the project link and the installed version.
 * Remote: left/right move between the buttons, down/up between the buttons and the indicator choice, OK
-  presses, Back closes. Any arrow cancels a pending confirmation.
+  presses, Back closes (or interrupts the **Test** demo). Any arrow cancels a pending confirmation.
 
 ---
 
@@ -564,8 +575,9 @@ Whether it works or not on your TV, a report helps (other TVs, soundbars and fir
 It collects the TV model and firmware (`getSystemInfo`), the installed version, `check` (python3, CEC probe, QML
 trial patch), `status` and the log, saves it to `earcng-report.txt` (`REPORT_FILE=…` to change), copies it
 to the clipboard on macOS and prints the link to the issue form
-([new report](https://github.com/emoorpheus/eArcNG/issues/new?template=report.yml)). The TV address is not
-included; read the text before posting. Nothing on the TV is changed.
+([new report](https://github.com/emoorpheus/eArcNG/issues/new?template=report.yml)). The TV address
+(including resolved SSH config alias hostnames and IPv6/URI hosts), `$HOME`, and `$SSH_KEY` are redacted; read
+the text before posting. Nothing on the TV is changed.
 
 ---
 

@@ -1,6 +1,7 @@
 # Тест tools/make-release.py: IPK + манифест Homebrew Channel + zip из git-тега + SHA256SUMS; repo.json в корне.
 #   python3 -m unittest discover -s tests -p 'test_*.py'
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -11,6 +12,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -86,10 +88,15 @@ class Release(unittest.TestCase):
     def check_sums(self, out, names):
         with open(os.path.join(out, "SHA256SUMS")) as f:
             lines = f.read().splitlines()
+        for line in lines:
+            self.assertRegex(line, r"^[0-9a-f]{64}  \S+$")
         self.assertEqual([l.split("  ", 1)[1] for l in lines], names)
         for line in lines:
             h, n = line.split("  ", 1)
             self.assertEqual(h, sha256(os.path.join(out, n)), n)
+        checker = ["sha256sum", "-c", "SHA256SUMS"] if shutil.which("sha256sum") else ["shasum", "-a", "256", "-c", "SHA256SUMS"]
+        r = subprocess.run(checker, cwd=out, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def test_draft_from_the_working_tree(self):
         root = self.tree()
@@ -209,6 +216,145 @@ class Release(unittest.TestCase):
         self.assertEqual(sorted(os.listdir(out)), sorted([IPK_NAME % self.v, MANIFEST, "SHA256SUMS"]),
                          "repo.json тестового репозитория удалён")
         self.assertEqual(self.manifest(out)["ipkUrl"], "%s/releases/download/v%s/%s" % (REPO, self.v, IPK_NAME % self.v))
+
+    def _seed_sentinels(self, out):
+        os.makedirs(out, exist_ok=True)
+        sentinels = {
+            IPK_NAME % self.v: b"sentinel-ipk",
+            MANIFEST: b"sentinel-manifest",
+            "earcng-%s.zip" % self.v: b"sentinel-zip",
+            "repo.json": b"sentinel-repo",
+            "SHA256SUMS": b"sentinel-sums",
+        }
+        for name, data in sentinels.items():
+            with open(os.path.join(out, name), "wb") as f:
+                f.write(data)
+        return sentinels
+
+    def _assert_sentinels(self, out, sentinels):
+        self.assertEqual(sorted(os.listdir(out)), sorted(sentinels.keys()))
+        for name, data in sentinels.items():
+            with open(os.path.join(out, name), "rb") as f:
+                self.assertEqual(f.read(), data, name)
+
+    def test_existing_out_preserved_when_tag_validation_fails(self):
+        if not shutil.which("git"):
+            self.skipTest("git not found")
+        root = self.tree()
+        self.release_ready(root)
+        html = os.path.join(root, "app", "index.html")
+        with open(html) as f:
+            orig_html = f.read()
+        with open(html, "w") as f:
+            f.write(orig_html.replace("· %s</div>" % self.v, "· 0.0.1</div>"))
+        self.git(root, "init", "-q")
+        self.git(root, "add", "-A")
+        self.git(root, "commit", "-q", "-m", "bad tag version")
+        self.git(root, "tag", "-a", "v" + self.v, "-m", "bad " + self.v)
+        with open(html, "w") as f:
+            f.write(orig_html)
+        out = os.path.join(root, "dist")
+        sentinels = self._seed_sentinels(out)
+        r = self.make(root, "v" + self.v)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("has other versions", r.stderr)
+        self._assert_sentinels(out, sentinels)
+
+    def test_existing_out_preserved_when_git_archive_fails(self):
+        real_git = shutil.which("git")
+        if not real_git:
+            self.skipTest("git not found")
+        root = self.tree()
+        self.release_ready(root)
+        self.git(root, "init", "-q")
+        self.git(root, "add", "-A")
+        self.git(root, "commit", "-q", "-m", "release")
+        self.git(root, "tag", "-a", "v" + self.v, "-m", "eArcNG " + self.v)
+        out = os.path.join(root, "dist")
+        sentinels = self._seed_sentinels(out)
+        bindir = os.path.join(self.tmp, "bin")
+        os.makedirs(bindir)
+        wrapper = os.path.join(bindir, "git")
+        with open(wrapper, "w") as f:
+            f.write("#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"archive\" ]; then echo 'boom' >&2; exit 1; fi\ndone\nexec %s \"$@\"\n" % real_git)
+        os.chmod(wrapper, 0o755)
+        env = dict(os.environ, PYTHONDONTWRITEBYTECODE="", PATH=bindir + os.pathsep + os.environ.get("PATH", ""))
+        r = subprocess.run([sys.executable, os.path.join(root, "tools", "make-release.py"), "v" + self.v],
+                           cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, env=env)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("git archive", r.stderr)
+        self._assert_sentinels(out, sentinels)
+
+    def test_loads_ipk_module_from_tag_via_importlib(self):
+        if not shutil.which("git"):
+            self.skipTest("git not found")
+        root = self.tree()
+        self.release_ready(root)
+        ipk_path = os.path.join(root, "backend", "ipk.py")
+        with open(ipk_path) as f:
+            orig_ipk = f.read()
+        tag_marker = "tag-marker <tag@example.invalid>"
+        wt_marker = "worktree-marker <wt@example.invalid>"
+        self.assertIn('MAINTAINER = "emoorpheus <https://github.com/emoorpheus/earcng>"', orig_ipk)
+        with open(ipk_path, "w") as f:
+            f.write(orig_ipk.replace('emoorpheus <https://github.com/emoorpheus/earcng>', tag_marker))
+        self.git(root, "init", "-q")
+        self.git(root, "add", "-A")
+        self.git(root, "commit", "-q", "-m", "release")
+        self.git(root, "tag", "-a", "v" + self.v, "-m", "eArcNG " + self.v)
+        with open(ipk_path, "w") as f:
+            f.write(orig_ipk.replace('emoorpheus <https://github.com/emoorpheus/earcng>', wt_marker))
+        spec = importlib.util.spec_from_file_location("earcng_make_release_test",
+                                                      os.path.join(root, "tools", "make-release.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        out = os.path.join(self.tmp, "out_tag")
+        old_dont_write = sys.dont_write_bytecode
+        old_path = list(sys.path)
+        try:
+            rc = mod.main(["make-release.py", "v" + self.v, "--out", out])
+        finally:
+            sys.dont_write_bytecode = old_dont_write
+            sys.path[:] = old_path
+        self.assertEqual(rc, 0)
+        self.assertEqual(list(sys.path), old_path)
+        with open(os.path.join(out, IPK_NAME % self.v), "rb") as f:
+            ctrl_tgz = {m["name"]: m["data"] for m in ar_members(f.read())}["control.tar.gz"]
+        with tarfile.open(fileobj=io.BytesIO(ctrl_tgz)) as t:
+            ctrl = t.extractfile("./control").read().decode("utf-8")
+        self.assertIn("Maintainer: %s\n" % tag_marker, ctrl)
+        self.assertNotIn(wt_marker, ctrl)
+
+    def test_write_uses_pid_scoped_tmp_and_cleans_up(self):
+        spec = importlib.util.spec_from_file_location("earcng_make_release_write_test",
+                                                      os.path.join(ROOT, "tools", "make-release.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        dst = os.path.join(self.tmp, "out.txt")
+        seen = []
+
+        def boom(src, target):
+            seen.append((src, target))
+            raise OSError("simulated replace failure")
+
+        with mock.patch.object(mod.os, "replace", side_effect=boom):
+            with self.assertRaises(OSError):
+                mod.write(dst, "hello")
+        self.assertEqual(seen, [("%s.tmp.%d" % (dst, os.getpid()), dst)])
+        self.assertFalse(os.path.exists(dst))
+        self.assertEqual([n for n in os.listdir(self.tmp) if ".tmp" in n], [])
+
+    def test_stale_zip_removed_after_draft_build(self):
+        root = self.tree()
+        out = os.path.join(self.tmp, "out_stale")
+        os.makedirs(out)
+        stale_zip = os.path.join(out, "earcng-%s.zip" % self.v)
+        with open(stale_zip, "wb") as f:
+            f.write(b"old-zip")
+        r = self.make(root, "--draft", "--out", out)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(os.path.exists(stale_zip))
+        self.assertEqual(sorted(os.listdir(out)), sorted([IPK_NAME % self.v, MANIFEST, "SHA256SUMS"]))
 
 
 class HomebrewDescription(unittest.TestCase):

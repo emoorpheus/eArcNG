@@ -6,6 +6,7 @@ import io
 import json
 import os
 import re
+import signal
 import struct
 import subprocess
 import sys
@@ -14,11 +15,44 @@ import threading
 import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BRIDGE = os.path.join(HERE, "..", "backend", "cec_volume_bridge.py")
 sys.path.insert(0, os.path.join(HERE, "..", "backend"))
 import cec_volume_bridge as b  # noqa: E402
+
+
+def read_text(path):
+    try:
+        with open(path) as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def wait_until(pred, timeout=3.0, step=0.01):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if pred():
+            return True
+        time.sleep(step)
+    return bool(pred())
+
+
+def write_patched_qml(d):
+    qml_dir = os.path.join(d, "volume")
+    os.makedirs(qml_dir, exist_ok=True)
+    qml = os.path.join(qml_dir, "StarfishVolume.qml")
+    qml_view = os.path.join(d, "StarfishVolumeView.qml")
+    mounts = os.path.join(d, "mounts")
+    with open(qml, "w") as f:
+        f.write("%s\nItem {\n    id: root\n    property int shownVolume: LS.audioService.volume\n}\n" % b.QML_MARK)
+    with open(qml_view, "w") as f:
+        f.write("%s\nItem {\n    value: volume.shownVolume\n}\n" % b.QML_MARK)
+    with open(mounts, "w") as f:
+        f.write("tmpfs %s tmpfs rw 0 0\ntmpfs %s tmpfs rw 0 0\n" % (qml, qml_view))
+    return qml, qml_view, mounts
 
 
 def cfg(**kw):
@@ -317,31 +351,48 @@ class BusLoop(unittest.TestCase):
         keys = b.KeyState()
         keys.devices = 1
         bus = b.CecBus(cfg(no_tap_file="/nonexistent"), rec, keys)
-        orig, b.fcntl.ioctl = b.fcntl.ioctl, fake_ioctl
         stop = threading.Event()
         t0 = time.monotonic()
+        started = threading.Event()
+        released_ev = threading.Event()
+        report_ev = threading.Event()
+
+        def tracking_ioctl(fd, req, buf, *a):
+            res = fake_ioctl(fd, req, buf, *a)
+            if req == b.CEC_TRANSMIT:
+                if len(sent) == 1:
+                    started.set()
+                elif len(sent) == 2:
+                    released_ev.set()
+                elif len(sent) == 3:
+                    report_ev.set()
+            return res
+
         th = threading.Thread(target=bus.loop, args=(stop, r, 99))
         th.daemon = True
-        try:
-            th.start()
-            time.sleep(0.1)
-            keys.set(True)                          # кнопка нажата
-            push("054441")                          # ТВ -> саундбар: "нажато"
-            time.sleep(0.15)
-            self.assertEqual([f for _, f in sent], [b.FRAME_GIVE_AUDIO], "пока держим - 05:45 не шлём")
-            keys.set(False)                         # отпустили (тап)
-            time.sleep(0.1)
-            push("507A15")                          # отчёт саундбара
-            time.sleep(0.8)
-        finally:
-            stop.set()
-            th.join(2)
-            b.fcntl.ioctl = orig
-            os.close(r)
-            os.close(w)
+        with mock.patch.object(b.fcntl, "ioctl", side_effect=tracking_ioctl):
+            try:
+                th.start()
+                self.assertTrue(started.wait(2.0), "initial 05:71 query")
+                keys.set(True)                          # кнопка нажата
+                push("054441")                          # ТВ -> саундбар: "нажато"
+                self.assertTrue(wait_until(lambda: ("key", "up") in rec.calls, timeout=2.0))
+                time.sleep(0.12)
+                self.assertEqual([f for _, f in sent], [b.FRAME_GIVE_AUDIO], "пока держим - 05:45 не шлём")
+                t_rel = time.monotonic() - t0
+                keys.set(False)                         # отпустили (тап)
+                self.assertTrue(released_ev.wait(2.0), "05:45 after release")
+                push("507A15")                          # отчёт саундбара
+                self.assertTrue(report_ev.wait(2.0), "05:71 after burst")
+                self.assertTrue(wait_until(lambda: ("report", 0x15) in rec.calls, timeout=2.0))
+            finally:
+                stop.set()
+                th.join(2)
+                os.close(r)
+                os.close(w)
         frames = [f for _, f in sent]
         self.assertEqual(frames, [b.FRAME_GIVE_AUDIO, b.FRAME_RELEASE, b.FRAME_GIVE_AUDIO])
-        self.assertLess(sent[1][0] - 0.25, 0.08, "05:45 сразу после отпускания: %r" % sent)
+        self.assertLess(sent[1][0] - t_rel, 0.15, "05:45 сразу после отпускания: %r (rel=%.2f)" % (sent, t_rel))
         self.assertEqual(rec.calls, [("key", "up"), ("report", 0x15)])
         self.assertEqual(rec.frames, [(("key", "up"), 0.0)], "кадр громкости ТВ -> защита native (кнопка нажата)")
         self.assertTrue(bus.sees_keys and bus.sees_reports)
@@ -383,13 +434,9 @@ class Audio(unittest.TestCase):
                         "sleep 0.2\n"
                         "echo '{\"returnValue\":true,\"volumeStatus\":{\"soundOutput\":\"tv_speaker\"}}'\n")
             os.chmod(fake, 0o755)
-            old_path = os.environ["PATH"]
-            os.environ["PATH"] = d + os.pathsep + old_path
-            try:
+            with mock.patch.dict(os.environ, {"PATH": d + os.pathsep + os.environ["PATH"]}):
                 rec = self.Rec()
                 b.AudioSubscriber(rec)(threading.Event())
-            finally:
-                os.environ["PATH"] = old_path
         self.assertEqual(rec.outputs, ["external_arc", "tv_speaker", None], "вывод через PTY (luna-send видит терминал)")
         self.assertEqual(rec.tv, ["forgotten"], "подписка оборвалась - состояние ТВ сброшено (native -> оверлей)")
 
@@ -410,12 +457,12 @@ class Inputs(unittest.TestCase):
 
 class Publish(unittest.TestCase):
     def test_dry_run_params(self):
-        b._LOG["path"] = None
-        p = b.Publisher("app", {"ttl": 2000, "variant": "ring"}, dry_run=True)
-        buf = io.StringIO()
-        with redirect_stdout(buf):
-            p({"volume": 21, "mute": False, "raw": 21, "max": 100, "reason": "report"})
-            p({"volume": 22, "mute": False, "raw": 22, "max": 100, "reason": "report"})
+        with mock.patch.dict(b._LOG, {"path": None}):
+            p = b.Publisher("app", {"ttl": 2000, "variant": "ring"}, dry_run=True)
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                p({"volume": 21, "mute": False, "raw": 21, "max": 100, "reason": "report"})
+                p({"volume": 22, "mute": False, "raw": 22, "max": 100, "reason": "report"})
         msgs = [json.loads(l.split(" ", 1)[1]) for l in buf.getvalue().splitlines()]
         self.assertEqual([m["seq"] for m in msgs], [1, 2])
         self.assertEqual(msgs[0]["sid"], msgs[1]["sid"])
@@ -430,11 +477,16 @@ class PublishLive(unittest.TestCase):
                 f.write('#!/bin/sh\nprintf "%%s\\n" "$4" >> "%s"\nsleep 0.3\necho \'{"returnValue":true}\'\n' % rec)
             os.chmod(fake, 0o755)
             p = b.Publisher("com.test.app", {"ttl": 2000})
+            self.addCleanup(p.close)
             p.luna = fake
             for v in range(21, 26):                 # 5 быстрых обновлений
                 p({"volume": v, "mute": False, "raw": v, "max": 100, "reason": "report"})
-                time.sleep(0.02)
-            time.sleep(1.0)
+                if v == 21:
+                    self.assertTrue(wait_until(lambda: os.path.exists(rec), timeout=2.0))
+                else:
+                    time.sleep(0.01)
+            self.assertTrue(wait_until(lambda: len(read_text(rec).splitlines()) >= 2, timeout=3.0))
+            p.close()
             with open(rec) as f:
                 calls = [json.loads(line) for line in f]
         self.assertEqual([c["id"] for c in calls], ["com.test.app"] * 2)
@@ -454,10 +506,12 @@ class Follower(unittest.TestCase):
                 got.extend(lines)
                 ev.set()
             stop = threading.Event()
-            t = threading.Thread(target=b.LogFollower(path, sink, poll=0.2), args=(stop,))
+            follower = b.LogFollower(path, sink, poll=0.2)
+            t = threading.Thread(target=follower, args=(stop,))
             t.daemon = True
             t.start()
-            time.sleep(0.3)
+            self.assertTrue(wait_until(lambda: not follower.skip_history, timeout=2.0))
+            time.sleep(0.05)
 
             def append(text):
                 ev.clear()
@@ -476,14 +530,10 @@ class Follower(unittest.TestCase):
             os.rename(path, path + ".1")                  # ротация
             with open(path, "w") as f:
                 f.write("r1 RX507A04\n")
-            deadline = time.monotonic() + 3
-            while "r1 RX507A04" not in got and time.monotonic() < deadline:
-                time.sleep(0.05)
+            self.assertTrue(wait_until(lambda: "r1 RX507A04" in got, timeout=3.0))
             with open(path, "w") as f:                    # усечение (copytruncate)
                 f.write("t1\n")
-            deadline = time.monotonic() + 3
-            while "t1" not in got and time.monotonic() < deadline:
-                time.sleep(0.05)
+            self.assertTrue(wait_until(lambda: "t1" in got, timeout=3.0))
             stop.set()
             t.join(2)
             self.assertNotIn("old RX507A01", got)
@@ -683,18 +733,50 @@ class NativeHub(unittest.TestCase):
         hub.set_tv_state(20, False)
         self.assertEqual(nat.states, [(20, False)])
 
+    def test_no_overlay_fallback_flag_and_hub(self):
+        self.assertTrue(b.build_parser().parse_args([]).overlay_fallback)
+        self.assertFalse(b.build_parser().parse_args(["--no-overlay-fallback"]).overlay_fallback)
+        nat = FakeNative(active=False)
+        hub, out, clock = make_hub(native=nat, overlay_fallback=False)
+        hub.on_report(0x14, "cec")                       # baseline tracked silently
+        hub.on_key("up", "remote")
+        clock.advance(0.2)
+        hub.on_report(0x15, "cec")
+        hub.on_level(22, False, "eim")
+        hub.on_report(0x64, "cec")                       # limit 100
+        hub.on_key("up", "remote")
+        hub.on_report(0x00, "cec")                       # limit 0
+        hub.on_key("down", "remote")
+        self.assertEqual(out, [], "no overlay launch while QML patch is inactive")
+        self.assertEqual(nat.pushes, [])
+        self.assertEqual(hub.raw, 0)
+        nat.on = True
+        clock.advance(0.2)
+        hub.on_report(0x12, "cec")
+        self.assertEqual(nat.pushes, [(18, True, "key")])
+        self.assertEqual(out, [])
+
+    def test_no_overlay_fallback_cli(self):
+        with tempfile.TemporaryDirectory() as d:
+            env = dict(os.environ, CEC_QML_FILE=os.path.join(d, "missing.qml"),
+                       CEC_MOUNTS=os.path.join(d, "mounts"))
+            r = subprocess.run(
+                [sys.executable, BRIDGE, "--dry-run", "--ui", "native", "--no-overlay-fallback",
+                 "--no-cec-device", "--no-input", "--no-audio",
+                 "--cec-log", os.path.join(d, "cecmessages"), "--exit-after", "0.5"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=20)
+            self.assertEqual(r.returncode, 0, r.stderr.decode())
+            err = r.stderr.decode()
+            self.assertIn("overlay-fallback=off", err)
+            self.assertIn("waiting for native-osd.sh apply (overlay fallback disabled)", err)
+
 
 class NativeHubWithSink(unittest.TestCase):
     def test_tv_state_known_later_mute_and_lost(self):
         with tempfile.TemporaryDirectory() as d:
-            qml, mounts = os.path.join(d, "StarfishVolume.qml"), os.path.join(d, "mounts")
-            with open(qml, "w") as f:
-                f.write("    property int shownVolume: LS.audioService.volume\n")
-            with open(mounts, "w") as f:
-                f.write("tmpfs %s tmpfs rw 0 0\n" % qml)
-            os.environ["CEC_QML_FILE"], os.environ["CEC_MOUNTS"] = qml, mounts
-            try:
-                b._LOG["path"] = None
+            qml, qml_view, mounts = write_patched_qml(d)
+            with mock.patch.dict(os.environ, {"CEC_QML_FILE": qml, "CEC_QML_VIEW_FILE": qml_view, "CEC_MOUNTS": mounts}), \
+                    mock.patch.dict(b._LOG, {"path": None}):
                 hub, out, clock = make_hub(native=b.NativeSink(dry_run=True))
                 buf = io.StringIO()
                 with redirect_stdout(buf):
@@ -711,8 +793,6 @@ class NativeHubWithSink(unittest.TestCase):
                     hub.forget_tv_state()
                     clock.advance(3)
                     hub.on_key("up", "remote")               # подписка оборвалась -> снова оверлей
-            finally:
-                del os.environ["CEC_QML_FILE"], os.environ["CEC_MOUNTS"]
         lines = [l for l in buf.getvalue().splitlines() if l.startswith("NATIVE")]
         self.assertEqual(lines, ["NATIVE setVolume 20 (start)", "NATIVE setVolume 21 (key)",
                                  "NATIVE setVolume 22 (unmute)"])
@@ -722,20 +802,19 @@ class NativeHubWithSink(unittest.TestCase):
 class NativeSinkLogic(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.TemporaryDirectory()
-        self.qml = os.path.join(self.d.name, "StarfishVolume.qml")
-        self.mounts = os.path.join(self.d.name, "mounts")
-        with open(self.qml, "w") as f:
-            f.write("Item {\n    id: root\n    property int shownVolume: LS.audioService.volume\n}\n")
+        self.addCleanup(self.d.cleanup)
+        self.qml, self.qml_view, self.mounts = write_patched_qml(self.d.name)
         with open(self.mounts, "w") as f:
             f.write("/dev/root / squashfs ro 0 0\n")
-        os.environ["CEC_QML_FILE"], os.environ["CEC_MOUNTS"] = self.qml, self.mounts
-        b._LOG["path"] = None
+        env_patch = mock.patch.dict(os.environ, {"CEC_QML_FILE": self.qml, "CEC_QML_VIEW_FILE": self.qml_view,
+                                                 "CEC_MOUNTS": self.mounts})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        log_patch = mock.patch.dict(b._LOG, {"path": None})
+        log_patch.start()
+        self.addCleanup(log_patch.stop)
         self.clock = Clock()
         self.n = b.NativeSink(dry_run=True, clock=self.clock)
-
-    def tearDown(self):
-        del os.environ["CEC_QML_FILE"], os.environ["CEC_MOUNTS"]
-        self.d.cleanup()
 
     def sets(self, fn):
         buf = io.StringIO()
@@ -747,7 +826,7 @@ class NativeSinkLogic(unittest.TestCase):
         self.n.tv_state(20, False)
         self.assertFalse(self.n.active())
         with open(self.mounts, "a") as f:
-            f.write("tmpfs %s tmpfs rw 0 0\n" % self.qml)
+            f.write("tmpfs %s tmpfs rw 0 0\ntmpfs %s tmpfs rw 0 0\n" % (self.qml, self.qml_view))
         self.assertFalse(self.n.active(), "перепроверка не чаще раза в 5 с")
         self.clock.advance(5)
         self.assertTrue(self.n.active())
@@ -756,7 +835,7 @@ class NativeSinkLogic(unittest.TestCase):
         self.n.tv_state(None, False)
         self.assertTrue(self.n.active())
         with open(self.qml, "w") as f:
-            f.write("Item {}\n")                          # смонтировано что-то без shownVolume
+            f.write("Item {}\n")                          # смонтировано что-то без shownVolume/QML_MARK
         self.clock.advance(5)
         self.assertFalse(self.n.active())
 
@@ -814,24 +893,28 @@ class NativeSinkLive(unittest.TestCase):
                         'case "$4" in *99*) echo \'{"returnValue":false,"errorText":"x"}\' ;; '
                         '*) echo \'{"returnValue":true}\' ;; esac\n' % rec)
             os.chmod(fake, 0o755)
-            b._LOG["path"] = None
-            n = b.NativeSink()
-            n.luna = fake
-            n.tv_state(20, False)
-            for v in range(21, 26):
-                n.push(v, True, "key")
-                time.sleep(0.02)
-            time.sleep(1.0)
-            self.assertEqual(n.tv_volume, 25)
-            n.push(99, True, "key")
-            time.sleep(0.6)
+            with mock.patch.dict(b._LOG, {"path": None}):
+                n = b.NativeSink()
+                self.addCleanup(n.close)
+                n.luna = fake
+                n.tv_state(20, False)
+                for v in range(21, 26):
+                    n.push(v, True, "key")
+                    if v == 21:
+                        self.assertTrue(wait_until(lambda: os.path.exists(rec), timeout=2.0))
+                    else:
+                        time.sleep(0.01)
+                self.assertTrue(wait_until(lambda: n.tv_volume == 25 and n.set_done >= n.set_start, timeout=3.0))
+                self.assertEqual(n.tv_volume, 25)
+                n.push(99, True, "key")
+                self.assertTrue(wait_until(lambda: n.rejects == 1 and n.set_done >= n.set_start, timeout=3.0))
+                n.close()
             with open(rec) as f:
                 calls = f.read().splitlines()
         self.assertEqual(calls, [b.AUDIO_SET_VOLUME + ' {"volume":21}', b.AUDIO_SET_VOLUME + ' {"volume":25}',
                                  b.AUDIO_SET_VOLUME + ' {"volume":99}'], "в полёте один, затем последнее")
         self.assertEqual(n.tv_volume, 25, "отклонённый setVolume не меняет известное значение ТВ")
         self.assertGreater(n.set_done, n.set_start)
-
 
     def test_rejections_turn_native_off_and_restore_the_indicator(self):
         with tempfile.TemporaryDirectory() as d:
@@ -841,23 +924,21 @@ class NativeSinkLive(unittest.TestCase):
             with open(osd, "w") as f:
                 f.write('echo "$1" >> "%s"; echo reverted\n' % rec)
             os.chmod(fake, 0o755)
-            b._LOG["path"] = None
-            os.environ["CEC_DIR"] = d
-            try:
+            with mock.patch.dict(b._LOG, {"path": None}), mock.patch.dict(os.environ, {"CEC_DIR": d}):
                 n = b.NativeSink()
-            finally:
-                del os.environ["CEC_DIR"]
-            n.luna = fake
-            n.tv_state(20, False)
-            for v in (21, 22, 23):
-                n.push(v, True, "key")
-                time.sleep(0.3)
-            time.sleep(0.5)
-            n.push(24, True, "key")
-            n.tv_state(None, True)
-            n.push(25, True, "key")
-            n.tv_state(None, False)                      # unmute после выключения - тоже ничего
-            time.sleep(0.3)
+                self.addCleanup(n.close)
+                n.luna = fake
+                n.tv_state(20, False)
+                for idx, v in enumerate((21, 22, 23), 1):
+                    n.push(v, True, "key")
+                    self.assertTrue(wait_until(lambda i=idx: n.rejects >= i, timeout=3.0))
+                self.assertTrue(wait_until(lambda: n.disabled is not None, timeout=3.0))
+                n.push(24, True, "key")
+                n.tv_state(None, True)
+                n.push(25, True, "key")
+                n.tv_state(None, False)                      # unmute после выключения - тоже ничего
+                self.assertTrue(wait_until(lambda: "revert" in read_text(rec).splitlines(), timeout=3.0))
+                n.close()
             with open(rec) as f:
                 calls = f.read().splitlines()
             no_native = os.path.exists(os.path.join(d, "no-native"))
@@ -896,10 +977,10 @@ class ReplayTelemetry(unittest.TestCase):
     def test_native_shows_only_real_values_and_never_misses_one(self):
         events = telemetry()
         self.assertEqual((sum(e[1] == "report" for e in events), sum(e[1] == "key" for e in events)), (79, 103))
-        b._LOG["path"] = None
-        nat = FakeNative()
-        hub, out, clock = make_hub(native=nat)
-        self.feed(hub, clock)
+        with mock.patch.dict(b._LOG, {"path": None}):
+            nat = FakeNative()
+            hub, out, clock = make_hub(native=nat)
+            self.feed(hub, clock)
         self.assertEqual(out, [], "в нативном режиме оверлей не запускается ни разу")
         reports = [(e[2] & 0x7F, bool(e[2] & 0x80)) for e in events if e[1] == "report"]
         real = set(v for v, m in reports if not m)
@@ -1003,8 +1084,7 @@ class Eim(unittest.TestCase):
         bus = FakeBus(running=True)
         e, hub, out, clock, q = self.poller('{"Volume":20}', bus=bus)
         logs = []
-        orig, b.log = b.log, lambda m, echo=True: logs.append(m)
-        try:
+        with mock.patch.object(b, "log", side_effect=lambda m, echo=True: logs.append(m)):
             e.step()
             clock.advance(b.EIM_GRACE + 1)
             e.step()
@@ -1031,8 +1111,6 @@ class Eim(unittest.TestCase):
             bus.running, bus.sees_reports = False, False  # монитор закрылся (Unavailable)
             e.step()
             self.assertEqual(q.calls, 2)
-        finally:
-            b.log = orig
         self.assertEqual([m for m in logs if m.startswith("arc source")],
                          ["arc source: eim getArcVolume (no 50:7A on the CEC bus after a key press)",
                           "arc source: CEC 50:7A (eim polling paused)",
@@ -1138,20 +1216,19 @@ class Eim(unittest.TestCase):
             return 0
         rec2 = Sink.Rec()
         bus = b.CecBus(cfg(arc_source="eim", no_tap_file="/nonexistent", final_query=False), rec2, b.KeyState())
-        orig, b.fcntl.ioctl = b.fcntl.ioctl, fake_ioctl
         stop = threading.Event()
         os.write(w, b"x")
         th = threading.Thread(target=bus.loop, args=(stop, r, None))
         th.daemon = True
-        try:
-            th.start()
-            time.sleep(0.3)
-        finally:
-            stop.set()
-            th.join(3)
-            b.fcntl.ioctl = orig
-            os.close(r)
-            os.close(w)
+        with mock.patch.object(b.fcntl, "ioctl", side_effect=fake_ioctl):
+            try:
+                th.start()
+                self.assertTrue(wait_until(lambda: bus.sees_reports and ("key", "up") in rec2.calls, timeout=2.0))
+            finally:
+                stop.set()
+                th.join(3)
+                os.close(r)
+                os.close(w)
         self.assertEqual(rec2.calls, [("key", "up")])
         self.assertTrue(bus.sees_reports)
 
@@ -1183,7 +1260,7 @@ class Eim(unittest.TestCase):
             th = threading.Thread(target=e, args=(stop,))
             th.daemon = True
             th.start()
-            time.sleep(0.5)
+            self.assertTrue(wait_until(lambda: len(read_text(calls).splitlines()) >= 2, timeout=3.0))
             stop.set()
             e.wake.set()
             th.join(3)
@@ -1206,18 +1283,16 @@ class Eim(unittest.TestCase):
 class Rejected(unittest.TestCase):
     def test_logged_once_per_text_and_interval(self):
         with tempfile.TemporaryDirectory() as d:
-            b._LOG["path"] = os.path.join(d, "log")
-            try:
+            log_path = os.path.join(d, "log")
+            with mock.patch.dict(b._LOG, {"path": log_path}):
                 p = b.Publisher("com.test.app", {}, dry_run=True)
                 err = '{"returnValue":false,"errorText":"app not found"}'
                 for i in range(5):
                     p.rejected(err, 100.0 + i)
                 p.rejected('{"returnValue":false,"errorText":"other"}', 106.0)
                 p.rejected('{"returnValue":false,"errorText":"other"}', 106.0 + b.REJECT_RELOG)
-                with open(b._LOG["path"]) as f:
+                with open(log_path) as f:
                     lines = [l.split(" ", 2)[2].strip() for l in f]
-            finally:
-                b._LOG["path"] = None
         self.assertEqual(lines, [
             'launch rejected: %s - is the eArcNG app (com.test.app) installed?' % err,
             'launch rejected: {"returnValue":false,"errorText":"other"} - is the eArcNG app (com.test.app) installed? '
@@ -1230,16 +1305,16 @@ class Rejected(unittest.TestCase):
             with open(fake, "w") as f:
                 f.write("#!/bin/sh\necho 'service error'\nexit 1\n")
             os.chmod(fake, 0o755)
-            sink = b.NativeSink(dry_run=False, timeout=2.0)
-            sink.luna = fake
-            sink.home = d
-            sink.tv_state(10, False)
-            for v in (11, 12, 13):
-                sink.push(v, True, "key")
-                deadline = time.monotonic() + 2.0
-                while sink.pending is not None and time.monotonic() < deadline:
-                    time.sleep(0.02)
-                time.sleep(0.05)
+            with mock.patch.dict(b._LOG, {"path": None}):
+                sink = b.NativeSink(dry_run=False, timeout=2.0)
+                self.addCleanup(sink.close)
+                sink.luna = fake
+                sink.home = d
+                sink.tv_state(10, False)
+                for idx, v in enumerate((11, 12, 13), 1):
+                    sink.push(v, True, "key")
+                    self.assertTrue(wait_until(lambda i=idx: sink.rejects >= i, timeout=2.0))
+                sink.close()
             self.assertEqual(sink.tv_volume, 10, "при exit != 0 tv_volume не обновляется")
             self.assertIsNotNone(sink.disabled, "3 ошибки exit != 0 подряд отключают native")
 
@@ -1272,14 +1347,9 @@ class AuditFixes(unittest.TestCase):
 
     def test_native_skipped_cleared_when_leaving_arc(self):
         with tempfile.TemporaryDirectory() as d:
-            qml, mounts = os.path.join(d, "StarfishVolume.qml"), os.path.join(d, "mounts")
-            with open(qml, "w") as f:
-                f.write("    property int shownVolume: LS.audioService.volume\n")
-            with open(mounts, "w") as f:
-                f.write("tmpfs %s tmpfs rw 0 0\n" % qml)
-            os.environ["CEC_QML_FILE"], os.environ["CEC_MOUNTS"] = qml, mounts
-            try:
-                b._LOG["path"] = None
+            qml, qml_view, mounts = write_patched_qml(d)
+            with mock.patch.dict(os.environ, {"CEC_QML_FILE": qml, "CEC_QML_VIEW_FILE": qml_view, "CEC_MOUNTS": mounts}), \
+                    mock.patch.dict(b._LOG, {"path": None}):
                 clock = Clock()
                 sink = b.NativeSink(dry_run=True, clock=clock)
                 hub = b.Hub(lambda p: None, cfg(), clock=clock, wall=lambda: clock.t + 1.7e9, native=sink)
@@ -1292,8 +1362,6 @@ class AuditFixes(unittest.TestCase):
                     hub.set_output("tv_speaker")             # switch away from ARC
                     self.assertIsNone(sink.skipped)
                     hub.set_tv_state(10, False)              # unmute TV speakers -> must NOT push 65
-            finally:
-                del os.environ["CEC_QML_FILE"], os.environ["CEC_MOUNTS"]
         self.assertEqual(buf.getvalue().strip(), "", "stale ARC volume must never be flushed on tv_speaker")
 
     def test_native_disabled_drops_pending_setvolume(self):
@@ -1304,31 +1372,22 @@ class AuditFixes(unittest.TestCase):
             with open(osd, "w") as f:
                 f.write('echo reverted\n')
             os.chmod(fake, 0o755)
-            b._LOG["path"] = None
-            os.environ["CEC_DIR"] = d
-            try:
+            with mock.patch.dict(b._LOG, {"path": None}), mock.patch.dict(os.environ, {"CEC_DIR": d}):
                 sink = b.NativeSink(timeout=2.0)
-            finally:
-                del os.environ["CEC_DIR"]
-            sink.luna = fake
-            sink.tv_state(20, False)
-            # Trigger 1st and 2nd rejections deterministically, then queue 24 while 23 is definitely in flight
-            for idx, v in enumerate((21, 22), 1):
-                sink.push(v, True, "key")
-                deadline = time.monotonic() + 3.0
-                while sink.rejects < idx and time.monotonic() < deadline:
-                    time.sleep(0.01)
-                self.assertEqual(sink.rejects, idx)
-            sink.push(23, True, "key")
-            deadline = time.monotonic() + 3.0
-            while sink.sets < 3 and time.monotonic() < deadline:
-                time.sleep(0.01)
-            self.assertEqual(sink.sets, 3)
-            sink.push(24, True, "key")                       # queued in pending while 3rd call is in flight
-            deadline = time.monotonic() + 3.0
-            while sink.disabled is None and time.monotonic() < deadline:
-                time.sleep(0.01)
-            time.sleep(0.25)
+                self.addCleanup(sink.close)
+                sink.luna = fake
+                sink.tv_state(20, False)
+                # Trigger 1st and 2nd rejections deterministically, then queue 24 while 23 is definitely in flight
+                for idx, v in enumerate((21, 22), 1):
+                    sink.push(v, True, "key")
+                    self.assertTrue(wait_until(lambda i=idx: sink.rejects >= i, timeout=3.0))
+                    self.assertEqual(sink.rejects, idx)
+                sink.push(23, True, "key")
+                self.assertTrue(wait_until(lambda: sink.sets >= 3, timeout=3.0))
+                self.assertEqual(sink.sets, 3)
+                sink.push(24, True, "key")                   # queued in pending while 3rd call is in flight
+                self.assertTrue(wait_until(lambda: sink.disabled is not None, timeout=3.0))
+                sink.close()
             with open(rec) as f:
                 calls = f.read().splitlines()
         self.assertIsNotNone(sink.disabled)
@@ -1344,24 +1403,13 @@ class AuditFixes(unittest.TestCase):
         self.assertEqual(rec.outputs, ["external_arc"])
         self.assertEqual(rec.tv, [(12, False)])
         # Verify PTY master fd is closed if subprocess.Popen fails
-        opened, closed = [], []
-        orig_openpty, orig_close, orig_popen, orig_which = os.openpty, os.close, subprocess.Popen, b.shutil.which
-        try:
-            def fake_openpty():
-                opened.append((1001, 1002))
-                return 1001, 1002
-
-            def fake_close(fd):
-                closed.append(fd)
-
-            def fake_popen(*args, **kwargs):
-                raise OSError(errno.ENOMEM, "fork failed")
-
-            os.openpty, os.close, subprocess.Popen, b.shutil.which = fake_openpty, fake_close, fake_popen, lambda _: "/bin/luna-send"
+        closed = []
+        with mock.patch.object(os, "openpty", return_value=(1001, 1002)), \
+                mock.patch.object(os, "close", side_effect=closed.append), \
+                mock.patch.object(subprocess, "Popen", side_effect=OSError(errno.ENOMEM, "fork failed")), \
+                mock.patch.object(b.shutil, "which", return_value="/bin/luna-send"):
             with self.assertRaises(OSError):
                 a(threading.Event())
-        finally:
-            os.openpty, os.close, subprocess.Popen, b.shutil.which = orig_openpty, orig_close, orig_popen, orig_which
         self.assertEqual(sorted(closed), [1001, 1002], "both slave and master fds must be closed on Popen failure")
 
     def test_cli_rejects_nan_inf_and_negative_floats(self):
@@ -1417,25 +1465,22 @@ class AuditFixes(unittest.TestCase):
 
         hub, out, clock = make_hub(query_delay=0.05)
         bus = b.CecBus(hub.cfg, hub, b.KeyState())
-        orig, b.fcntl.ioctl = b.fcntl.ioctl, fake_ioctl
         stop = threading.Event()
         th = threading.Thread(target=bus.loop, args=(stop, r, 99))
         th.daemon = True
-        try:
-            th.start()
-            time.sleep(0.1)
-            self.assertEqual(sent, [b.FRAME_GIVE_AUDIO], "startup baseline query")
-            hub.set_output("tv_speaker")
-            hub.set_output("external_arc")                   # returning to ARC schedules a fresh 05:71
-            deadline = time.monotonic() + 2.5
-            while len(sent) < 2 and time.monotonic() < deadline:
-                time.sleep(0.05)
-        finally:
-            stop.set()
-            th.join(2)
-            b.fcntl.ioctl = orig
-            os.close(r)
-            os.close(w)
+        with mock.patch.object(b.fcntl, "ioctl", side_effect=fake_ioctl):
+            try:
+                th.start()
+                self.assertTrue(wait_until(lambda: len(sent) >= 1, timeout=2.0))
+                self.assertEqual(sent, [b.FRAME_GIVE_AUDIO], "startup baseline query")
+                hub.set_output("tv_speaker")
+                hub.set_output("external_arc")                   # returning to ARC schedules a fresh 05:71
+                self.assertTrue(wait_until(lambda: len(sent) >= 2, timeout=2.5))
+            finally:
+                stop.set()
+                th.join(2)
+                os.close(r)
+                os.close(w)
         self.assertEqual(sent, [b.FRAME_GIVE_AUDIO, b.FRAME_GIVE_AUDIO],
                          "returning to ARC must re-query 05:71 for a fresh baseline")
 
@@ -1460,9 +1505,7 @@ class AuditFixes(unittest.TestCase):
         th.daemon = True
         try:
             th.start()
-            deadline = time.monotonic() + 1.0
-            while len(calls) < 2 and time.monotonic() < deadline:
-                time.sleep(0.02)
+            self.assertTrue(wait_until(lambda: len(calls) >= 2, timeout=1.0))
             elapsed = time.monotonic() - t0
         finally:
             stop.set()
@@ -1470,6 +1513,657 @@ class AuditFixes(unittest.TestCase):
             th.join(2)
         self.assertGreaterEqual(len(calls), 2, "key press during step() must wake immediately")
         self.assertLess(elapsed, 0.5, "second query must not sleep full EIM_IDLE")
+
+
+class ReviewFixes(unittest.TestCase):
+    def test_native_sink_is_disabled_and_hub_uses_it(self):
+        class SpyNative(object):
+            def __init__(self):
+                self.checked = 0
+                self.cleared = 0
+
+            def is_disabled(self):
+                self.checked += 1
+                return True
+
+            def refresh(self):
+                return True
+
+            def clear_skipped(self):
+                self.cleared += 1
+
+            def tv_state(self, volume, mute):
+                return False
+
+            def active(self):
+                return False
+
+        spy = SpyNative()
+        hub, out, clock = make_hub(native=spy)
+        hub.set_tv_state(10, False)
+        self.assertEqual((spy.checked, spy.cleared), (1, 1))
+        with tempfile.TemporaryDirectory() as d:
+            qml, qml_view, mounts = write_patched_qml(d)
+            with mock.patch.dict(os.environ, {"CEC_QML_FILE": qml, "CEC_QML_VIEW_FILE": qml_view, "CEC_MOUNTS": mounts}), \
+                    mock.patch.dict(b._LOG, {"path": None}):
+                n = b.NativeSink(dry_run=True)
+                self.assertFalse(n.is_disabled())
+                n.disabled = "boom"
+                self.assertTrue(n.is_disabled())
+
+    def test_publisher_close_terminates_inflight_child_and_joins_thread(self):
+        with tempfile.TemporaryDirectory() as d:
+            fake, pidf = os.path.join(d, "luna-send"), os.path.join(d, "child.pid")
+            with open(fake, "w") as f:
+                f.write('#!/bin/sh\necho $$ > "%s"\nexec sleep 10\n' % pidf)
+            os.chmod(fake, 0o755)
+            logs = []
+            with mock.patch.object(b, "log", side_effect=lambda m, echo=True: logs.append(m)):
+                p = b.Publisher("com.test.app", {"ttl": 2000})
+                self.addCleanup(p.close)
+                p.luna = fake
+                p({"volume": 21, "mute": False, "raw": 21, "max": 100, "reason": "report"})
+                self.assertTrue(wait_until(lambda: read_text(pidf).strip().isdigit(), timeout=2.0))
+                pid = int(read_text(pidf).strip())
+                t0 = time.monotonic()
+                p.close(timeout=1.5)
+                elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 1.5)
+            self.assertFalse(p._thread.is_alive())
+            with self.assertRaises(OSError):
+                os.kill(pid, 0)
+            self.assertFalse(any("launch rejected" in m for m in logs), logs)
+
+    def test_native_sink_close_terminates_inflight_child_without_rejection(self):
+        with tempfile.TemporaryDirectory() as d:
+            fake, pidf = os.path.join(d, "luna-send"), os.path.join(d, "child.pid")
+            with open(fake, "w") as f:
+                f.write('#!/bin/sh\necho $$ > "%s"\nexec sleep 10\n' % pidf)
+            os.chmod(fake, 0o755)
+            logs = []
+            with mock.patch.object(b, "log", side_effect=lambda m, echo=True: logs.append(m)):
+                n = b.NativeSink()
+                self.addCleanup(n.close)
+                n.luna = fake
+                n.tv_state(20, False)
+                n.push(21, True, "key")
+                self.assertTrue(wait_until(lambda: read_text(pidf).strip().isdigit(), timeout=2.0))
+                pid = int(read_text(pidf).strip())
+                t0 = time.monotonic()
+                n.close(timeout=1.5)
+                elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 1.5)
+            self.assertFalse(n._thread.is_alive())
+            self.assertEqual(n.rejects, 0)
+            self.assertIsNone(n.disabled)
+            with self.assertRaises(OSError):
+                os.kill(pid, 0)
+            self.assertFalse(any("setVolume rejected" in m for m in logs), logs)
+
+    def test_native_sink_revert_uses_start_new_session_without_die_with_parent(self):
+        with tempfile.TemporaryDirectory() as d:
+            calls = []
+
+            class FakeProc(object):
+                returncode = 0
+
+                def communicate(self, timeout=None):
+                    return b"reverted\n", None
+
+                def poll(self):
+                    return 0
+
+            def fake_popen(cmd, **kw):
+                calls.append((cmd, kw))
+                return FakeProc()
+
+            with mock.patch.dict(b._LOG, {"path": None}), mock.patch.object(subprocess, "Popen", side_effect=fake_popen):
+                n = b.NativeSink(dry_run=True)
+                n.home = d
+                n._revert()
+            self.assertEqual(len(calls), 1)
+            cmd, kw = calls[0]
+            self.assertEqual(cmd, ["sh", os.path.join(d, "native-osd.sh"), "revert"])
+            self.assertTrue(kw.get("start_new_session"))
+            self.assertIsNone(kw.get("preexec_fn"))
+
+    def test_eim_query_stop_terminates_child(self):
+        with tempfile.TemporaryDirectory() as d:
+            fake, pidf = os.path.join(d, "luna-send"), os.path.join(d, "child.pid")
+            with open(fake, "w") as f:
+                f.write('#!/bin/sh\necho $$ > "%s"\nexec sleep 10\n' % pidf)
+            os.chmod(fake, 0o755)
+            stop = threading.Event()
+            done = threading.Event()
+            th = threading.Thread(target=lambda: (b.eim_query(fake, timeout=5.0, stop=stop), done.set()))
+            th.daemon = True
+            th.start()
+            self.assertTrue(wait_until(lambda: read_text(pidf).strip().isdigit(), timeout=2.0))
+            pid = int(read_text(pidf).strip())
+            t0 = time.monotonic()
+            stop.set()
+            self.assertTrue(done.wait(1.5))
+            self.assertLess(time.monotonic() - t0, 1.5)
+            with self.assertRaises(OSError):
+                os.kill(pid, 0)
+
+    def test_input_watcher_ignores_transient_errors_and_releases_on_fatal(self):
+        r, w = os.pipe()
+        ev_down = b.INPUT_EVENT.pack(0, 0, b.EV_KEY, b.KEY_VOLUMEUP, 1)
+        reads = [ev_down, OSError(errno.EAGAIN, "again"), OSError(errno.EWOULDBLOCK, "block"),
+                 OSError(errno.EINTR, "intr"), OSError(errno.ENODEV, "gone")]
+        read_idx = [0]
+        saw_all_transient = threading.Event()
+        closed_fds = []
+        orig_close = os.close
+
+        def fake_read(fd, n):
+            idx = read_idx[0]
+            read_idx[0] += 1
+            if idx >= len(reads):
+                return b""
+            item = reads[idx]
+            if idx == 3:
+                saw_all_transient.set()
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        def fake_close(fd):
+            closed_fds.append(fd)
+            orig_close(fd)
+
+        select_calls = [0]
+
+        def fake_select(rfds, wfds, xfds, timeout):
+            select_calls[0] += 1
+            if select_calls[0] == 1:
+                raise OSError(errno.EINTR, "intr")
+            if read_idx[0] < len(reads):
+                return list(rfds), [], []
+            time.sleep(0.02)
+            return [], [], []
+
+        def fake_sync(fds, paths):
+            if not fds and r not in closed_fds:
+                fds[r] = ("/dev/input/event0", "event0(fake)")
+                paths["/dev/input/event0"] = r
+
+        rec = Sink.Rec()
+        keys = b.KeyState()
+        watcher = b.InputWatcher(rec, keys, rescan=30.0, empty_rescan=30.0)
+        stop = threading.Event()
+        th = threading.Thread(target=watcher, args=(stop,))
+        th.daemon = True
+        with mock.patch.object(b, "sync_volume_inputs", side_effect=lambda fds, paths: (fake_sync(fds, paths), [])[1]), \
+                mock.patch.object(b.select, "select", side_effect=fake_select), \
+                mock.patch.object(os, "read", side_effect=fake_read), \
+                mock.patch.object(os, "close", side_effect=fake_close), \
+                mock.patch.dict(b._LOG, {"path": None}):
+            try:
+                th.start()
+                self.assertTrue(saw_all_transient.wait(2.0))
+                self.assertTrue(wait_until(lambda: r in closed_fds, timeout=2.0))
+            finally:
+                stop.set()
+                th.join(2.0)
+                if w not in closed_fds:
+                    orig_close(w)
+        self.assertIn(r, closed_fds)
+        self.assertFalse(keys.snapshot()[0], "ENODEV must release held key for dropped fd")
+        self.assertEqual(keys.devices, 0)
+        self.assertEqual(rec.calls, [("key", "up")])
+
+    def test_set_output_none_preserves_gate_and_skips_wake(self):
+        hub, out, clock = make_hub()
+        hub.activity = threading.Event()
+        hub.on_arc_ready = threading.Event()
+        logs = []
+        with mock.patch.object(b, "log", side_effect=lambda m, echo=True: logs.append(m)):
+            hub.set_output(None)
+            self.assertEqual(logs, [])
+            hub.set_output("tv_speaker")
+            hub.activity.clear()
+            hub.on_arc_ready.clear()
+            hub.set_output(None)
+            self.assertIsNone(hub.output)
+            self.assertFalse(hub.output_ok)
+            self.assertFalse(hub.activity.is_set())
+            self.assertFalse(hub.on_arc_ready.is_set())
+            self.assertEqual(logs[-1], "sound output: unknown (subscription lost) -> indicator off")
+            hub.set_output("external_arc")
+            hub.activity.clear()
+            hub.on_arc_ready.clear()
+            hub.set_output(None)
+            self.assertTrue(hub.output_ok)
+            self.assertFalse(hub.activity.is_set())
+            self.assertFalse(hub.on_arc_ready.is_set())
+            self.assertEqual(logs[-1], "sound output: unknown (subscription lost) -> indicator on")
+        hub2, _, _ = make_hub(any_output=True)
+        hub2.activity = threading.Event()
+        hub2.on_arc_ready = threading.Event()
+        hub2.set_output("tv_speaker")
+        hub2.activity.clear()
+        hub2.on_arc_ready.clear()
+        hub2.set_output(None)
+        self.assertTrue(hub2.output_ok)
+        self.assertFalse(hub2.activity.is_set())
+        self.assertFalse(hub2.on_arc_ready.is_set())
+
+    def test_deferred_qml_activation_syncs_baseline_and_respects_force(self):
+        with tempfile.TemporaryDirectory() as d:
+            qml, qml_view, mounts = write_patched_qml(d)
+            with open(mounts, "w") as f:
+                f.write("/dev/root / squashfs ro 0 0\n")
+            with mock.patch.dict(os.environ, {"CEC_QML_FILE": qml, "CEC_QML_VIEW_FILE": qml_view, "CEC_MOUNTS": mounts}), \
+                    mock.patch.dict(b._LOG, {"path": None}):
+                clock = Clock()
+                sink = b.NativeSink(dry_run=True, clock=clock)
+                hub = b.Hub(lambda p: None, cfg(), clock=clock, wall=lambda: clock.t + 1.7e9, native=sink)
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    hub.set_output("external_arc")
+                    hub.set_tv_state(17, False)
+                    hub.on_report(0x14, "cec")
+                    self.assertFalse(hub.check_native(force=False))
+                    with open(mounts, "w") as f:
+                        f.write("tmpfs %s tmpfs rw 0 0\ntmpfs %s tmpfs rw 0 0\n" % (qml, qml_view))
+                    self.assertFalse(hub.check_native(force=False))
+                    self.assertTrue(hub.check_native(force=True))
+            lines = [l for l in buf.getvalue().splitlines() if l.startswith("NATIVE")]
+            self.assertEqual(lines, ["NATIVE setVolume 20 (start)"])
+
+    def test_deferred_qml_activation_skips_when_matching_or_muted(self):
+        with tempfile.TemporaryDirectory() as d:
+            qml, qml_view, mounts = write_patched_qml(d)
+            with open(mounts, "w") as f:
+                f.write("/dev/root / squashfs ro 0 0\n")
+            with mock.patch.dict(os.environ, {"CEC_QML_FILE": qml, "CEC_QML_VIEW_FILE": qml_view, "CEC_MOUNTS": mounts}), \
+                    mock.patch.dict(b._LOG, {"path": None}):
+                clock = Clock()
+                sink = b.NativeSink(dry_run=True, clock=clock)
+                hub = b.Hub(lambda p: None, cfg(), clock=clock, wall=lambda: clock.t + 1.7e9, native=sink)
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    hub.set_output("external_arc")
+                    hub.set_tv_state(20, False)
+                    hub.on_report(0x14, "cec")
+                    with open(mounts, "w") as f:
+                        f.write("tmpfs %s tmpfs rw 0 0\ntmpfs %s tmpfs rw 0 0\n" % (qml, qml_view))
+                    self.assertTrue(hub.check_native(force=True))
+            self.assertEqual(buf.getvalue().strip(), "")
+            with open(mounts, "w") as f:
+                f.write("/dev/root / squashfs ro 0 0\n")
+            with mock.patch.dict(os.environ, {"CEC_QML_FILE": qml, "CEC_QML_VIEW_FILE": qml_view, "CEC_MOUNTS": mounts}), \
+                    mock.patch.dict(b._LOG, {"path": None}):
+                clock = Clock()
+                sink = b.NativeSink(dry_run=True, clock=clock)
+                hub = b.Hub(lambda p: None, cfg(), clock=clock, wall=lambda: clock.t + 1.7e9, native=sink)
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    hub.set_output("external_arc")
+                    hub.set_tv_state(17, False)
+                    hub.on_report(0x94, "cec")
+                    with open(mounts, "w") as f:
+                        f.write("tmpfs %s tmpfs rw 0 0\ntmpfs %s tmpfs rw 0 0\n" % (qml, qml_view))
+                    self.assertTrue(hub.check_native(force=True))
+            self.assertEqual(buf.getvalue().strip(), "")
+
+    def test_sigusr1_triggers_immediate_native_recheck(self):
+        with tempfile.TemporaryDirectory() as d:
+            qml, qml_view, mounts = write_patched_qml(d)
+            with open(mounts, "w") as f:
+                f.write("/dev/root / squashfs ro 0 0\n")
+            pidfile = os.path.join(d, "bridge.pid")
+            log_file = os.path.join(d, "bridge.log")
+            env = dict(os.environ, CEC_QML_FILE=qml, CEC_QML_VIEW_FILE=qml_view, CEC_MOUNTS=mounts)
+            proc = subprocess.Popen(
+                [sys.executable, BRIDGE, "--dry-run", "--ui", "native", "--no-cec-device", "--no-input",
+                 "--no-audio", "--cec-log", os.path.join(d, "cecmessages"), "--log-file", log_file,
+                 "--pidfile", pidfile],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+            try:
+                self.assertTrue(wait_until(lambda: "not active" in read_text(log_file), timeout=3.0))
+                self.assertTrue(wait_until(lambda: read_text(pidfile).strip().isdigit(), timeout=2.0))
+                pid = int(read_text(pidfile).strip())
+                with open(mounts, "w") as f:
+                    f.write("tmpfs %s tmpfs rw 0 0\ntmpfs %s tmpfs rw 0 0\n" % (qml, qml_view))
+                t0 = time.monotonic()
+                os.kill(pid, signal.SIGUSR1)
+                self.assertTrue(wait_until(lambda: "native OSD patch active" in read_text(log_file), timeout=1.5),
+                                read_text(log_file))
+                self.assertLess(time.monotonic() - t0, 1.5)
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+                if proc.stdout is not None:
+                    proc.stdout.close()
+                if proc.stderr is not None:
+                    proc.stderr.close()
+
+    def test_patch_mounted_requires_both_files_and_marker(self):
+        with tempfile.TemporaryDirectory() as d:
+            qml, qml_view, mounts = write_patched_qml(d)
+            with mock.patch.dict(os.environ, {"CEC_QML_FILE": qml, "CEC_QML_VIEW_FILE": qml_view, "CEC_MOUNTS": mounts}):
+                n = b.NativeSink(dry_run=True)
+                self.assertTrue(n.patch_mounted())
+                with open(mounts, "w") as f:
+                    f.write("tmpfs %s tmpfs rw 0 0\n" % qml)
+                self.assertFalse(n.patch_mounted(), "only StarfishVolume.qml mounted")
+                with open(mounts, "w") as f:
+                    f.write("tmpfs %s tmpfs rw 0 0\n" % qml_view)
+                self.assertFalse(n.patch_mounted(), "only StarfishVolumeView.qml mounted")
+                with open(mounts, "w") as f:
+                    f.write("tmpfs %s tmpfs rw 0 0\ntmpfs %s tmpfs rw 0 0\n" % (qml, qml_view))
+                with open(qml, "w") as f:
+                    f.write("property int shownVolume: 0\n")
+                self.assertFalse(n.patch_mounted(), "StarfishVolume.qml missing QML_MARK")
+                with open(qml, "w") as f:
+                    f.write("%s\nproperty int shownVolume: 0\n" % b.QML_MARK)
+                with open(qml_view, "w") as f:
+                    f.write("value: volume.shownVolume\n")
+                self.assertFalse(n.patch_mounted(), "StarfishVolumeView.qml missing QML_MARK")
+                with open(qml_view, "w") as f:
+                    f.write("%s\nItem {}\n" % b.QML_MARK)
+                self.assertFalse(n.patch_mounted(), "StarfishVolumeView.qml missing volume.shownVolume")
+
+    def test_qml_view_env_resolution(self):
+        clean = {k: v for k, v in os.environ.items() if k not in ("CEC_QML_FILE", "CEC_QML_VIEW_FILE", "QML_VIEWS")}
+        with mock.patch.dict(os.environ, clean, clear=True):
+            n = b.NativeSink(dry_run=True)
+            self.assertEqual((n.qml, n.qml_view), (b.QML_VOLUME, b.QML_VIEW))
+        with mock.patch.dict(os.environ, dict(clean, CEC_QML_FILE="/tmp/x/volume/StarfishVolume.qml"), clear=True):
+            n = b.NativeSink(dry_run=True)
+            self.assertEqual(n.qml_view, "/tmp/x/StarfishVolumeView.qml")
+        with mock.patch.dict(os.environ, dict(clean, CEC_QML_FILE="/tmp/y/StarfishVolume.qml"), clear=True):
+            n = b.NativeSink(dry_run=True)
+            self.assertEqual(n.qml_view, "/tmp/y/StarfishVolumeView.qml")
+        with mock.patch.dict(os.environ, dict(clean, CEC_QML_FILE="/tmp/x/volume/StarfishVolume.qml", QML_VIEWS="/tmp/z"), clear=True):
+            n = b.NativeSink(dry_run=True)
+            self.assertEqual(n.qml_view, "/tmp/z/StarfishVolumeView.qml")
+        with mock.patch.dict(os.environ, dict(clean, CEC_QML_FILE="/tmp/x/volume/StarfishVolume.qml", QML_VIEWS="/tmp/z",
+                                              CEC_QML_VIEW_FILE="/tmp/w/Custom.qml"), clear=True):
+            n = b.NativeSink(dry_run=True)
+            self.assertEqual(n.qml_view, "/tmp/w/Custom.qml")
+
+    def test_native_skipped_cleared_on_soundbar_mute(self):
+        with tempfile.TemporaryDirectory() as d:
+            qml, qml_view, mounts = write_patched_qml(d)
+            with mock.patch.dict(os.environ, {"CEC_QML_FILE": qml, "CEC_QML_VIEW_FILE": qml_view, "CEC_MOUNTS": mounts}), \
+                    mock.patch.dict(b._LOG, {"path": None}):
+                clock = Clock()
+                sink = b.NativeSink(dry_run=True, clock=clock)
+                hub = b.Hub(lambda p: None, cfg(), clock=clock, wall=lambda: clock.t + 1.7e9, native=sink)
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    hub.set_output("external_arc")
+                    hub.set_tv_state(15, True)
+                    hub.on_report(0x41, "cec")
+                    self.assertEqual(sink.skipped, 65)
+                    hub.on_report(0xC1, "cec")               # soundbar muted
+                    self.assertIsNone(sink.skipped)
+                    hub.set_tv_state(15, False)
+        self.assertEqual(buf.getvalue().strip(), "")
+
+    def test_cec_loop_ignores_failed_rx_or_tx_status(self):
+        r, w = os.pipe()
+        queue = [
+            (bytes.fromhex("507A10"), 0x02, 0x00),
+            (bytes.fromhex("507A11"), 0x00, 0x04),
+            (bytes.fromhex("507A12"), 0x01, 0x04),
+            (bytes.fromhex("507A13"), 0x01, 0x00),
+            (bytes.fromhex("054441"), 0x00, 0x01),
+            (bytes.fromhex("507A14"), 0x00, 0x00),
+        ]
+
+        def fake_ioctl(fd, req, buf, *a):
+            if req == b.CEC_RECEIVE:
+                if not queue:
+                    raise OSError(errno.EAGAIN, "empty")
+                frame, rx_st, tx_st = queue.pop(0)
+                buf[:] = b.CEC_MSG.pack(0, 0, len(frame), 0, 0, 0, frame, 0, rx_st, tx_st, 0, 0, 0, 0)
+                return 0
+            return 0
+
+        rec = Sink.Rec()
+        bus = b.CecBus(cfg(no_tap_file="/nonexistent", final_query=False), rec, b.KeyState())
+        stop = threading.Event()
+        os.write(w, b"x")
+        th = threading.Thread(target=bus.loop, args=(stop, r, None))
+        th.daemon = True
+        with mock.patch.object(b.fcntl, "ioctl", side_effect=fake_ioctl):
+            try:
+                th.start()
+                self.assertTrue(wait_until(lambda: not queue and ("report", 0x14) in rec.calls, timeout=2.0))
+            finally:
+                stop.set()
+                th.join(2.0)
+                os.close(r)
+                os.close(w)
+        self.assertEqual(rec.calls, [("report", 0x13), ("key", "up"), ("report", 0x14)])
+
+    def test_cec_send_logs_tx_status_failure(self):
+        logs = []
+
+        def fake_ioctl(fd, req, buf, *a):
+            self.assertEqual(req, b.CEC_TRANSMIT)
+            buf[50] = 0x04                                   # tx_status field offset
+            return 0
+
+        bus = b.CecBus(cfg(no_tap_file="/nonexistent"), Sink.Rec(), b.KeyState())
+        with mock.patch.object(b.fcntl, "ioctl", side_effect=fake_ioctl), \
+                mock.patch.dict(b._LOG, {"debug": True}), \
+                mock.patch.object(b, "log", side_effect=lambda m, echo=True: logs.append(m)):
+            bus.send(99, b.FRAME_GIVE_AUDIO)
+        self.assertTrue(any("tx_status=0x04" in m and "failed" in m for m in logs), logs)
+
+    def test_key_state_multi_device_and_release_fd(self):
+        now = [100.0]
+        ks = b.KeyState(clock=lambda: now[0])
+        ks.devices = 2
+        ks.set(True, key=(10, b.KEY_VOLUMEUP))
+        now[0] = 101.0
+        ks.set(True, key=(20, b.KEY_VOLUMEUP))
+        now[0] = 102.0
+        ks.set(False, key=(10, b.KEY_VOLUMEUP))
+        self.assertEqual(ks.snapshot(), (True, 101.0, 2))
+        now[0] = 103.0
+        ks.release_fd(20)
+        self.assertEqual(ks.snapshot(), (False, 101.0, 2))
+        self.assertAlmostEqual(ks.idle_for(104.0), 1.0)
+        now[0] = 200.0
+        ks.set(True, key=(10, b.KEY_VOLUMEUP))
+        now[0] = 210.0
+        ks.set(True, key=(20, b.KEY_VOLUMEUP))
+        now[0] = 216.0
+        self.assertEqual(ks.snapshot(), (True, 210.0, 2))
+        rec = Sink.Rec()
+        w = b.InputWatcher(rec, ks)
+        w.events(b.INPUT_EVENT.pack(0, 0, b.EV_KEY, b.KEY_VOLUMEDOWN, 1), fd=30)
+        self.assertIn((30, b.KEY_VOLUMEDOWN), ks.active)
+
+    def test_eim_bus_wait_not_reset_by_rapid_taps(self):
+        bus = FakeBus(running=True, sees_reports=False)
+        hub, out, clock = make_hub()
+        q = Script('{"Volume":20}')
+        e = b.EimPoller(hub, hub.cfg, bus, query=q, clock=clock)
+        e.step()
+        clock.advance(b.EIM_GRACE + 1.0)
+        hub.on_key("up", "cec")
+        clock.advance(0.2)
+        e.step()
+        self.assertEqual(q.calls, 0)
+        clock.advance(0.3)
+        hub.on_key("up", "cec")
+        clock.advance(0.2)
+        e.step()
+        self.assertEqual(q.calls, 0)
+        clock.advance(0.2)
+        hub.on_key("up", "cec")
+        clock.advance(0.2)
+        e.step()
+        self.assertEqual(q.calls, 1)
+
+    def test_eim_grace_and_non_arc_pause_logs(self):
+        bus = FakeBus(running=False, sees_reports=False)
+        hub, out, clock = make_hub()
+        q = Script('{"Volume":20}')
+        e = b.EimPoller(hub, hub.cfg, bus, query=q, clock=clock)
+        logs = []
+        with mock.patch.object(b, "log", side_effect=lambda m, echo=True: logs.append(m)):
+            e.step()
+            self.assertEqual(logs, [])
+            clock.advance(b.EIM_GRACE + 0.1)
+            e.step()
+            self.assertTrue(e.active)
+            e.started = clock.t                               # simulate retry after Unavailable
+            e.step()
+            self.assertTrue(e.active)
+            self.assertFalse(any("CEC 50:7A" in m for m in logs), logs)
+            clock.advance(b.EIM_GRACE + 0.1)
+            hub.set_output("tv_speaker")
+            e.step()
+            self.assertFalse(e.active)
+            self.assertTrue(any("non-ARC sound output" in m for m in logs), logs)
+            self.assertFalse(any("CEC 50:7A" in m for m in logs), logs)
+
+    def test_eim_ignores_zero_raw_briefly_after_mute_key(self):
+        hub, out, clock = make_hub(arc_source="eim")
+        q = Script('{"Volume":20}')
+        e = b.EimPoller(hub, hub.cfg, None, query=q, clock=clock)
+        hub.set_tv_state(20, False)
+        e.step()
+        self.assertEqual((hub.raw, out), (20, []))
+        hub.on_key("mute", "remote")
+        self.assertEqual(e.step(), b.EIM_FAST)
+        clock.advance(0.1)
+        hub.on_level(0, None, "eim")
+        self.assertEqual(hub.raw, 20)
+        clock.advance(b.EIM_MUTE_HOLD)
+        hub.on_level(0, None, "eim")
+        self.assertEqual(hub.raw, 0)
+        hub.on_level(20, False, "eim")
+        hub.on_key("mute", "remote")
+        hub.set_tv_state(20, True)
+        clock.advance(0.05)
+        hub.on_level(0, None, "eim")
+        self.assertEqual((hub.raw, hub.mute), (0, True))
+
+    def test_hub_eim_state_and_first_key_after_bounded(self):
+        hub, out, clock = make_hub()
+        for i in range(70):
+            clock.advance(0.1)
+            hub.on_key("up", "remote")
+        output_ok, key_at, mute_key_at, key_seq = hub.eim_state()
+        self.assertEqual((output_ok, key_seq), (True, 70))
+        self.assertAlmostEqual(key_at, clock.t)
+        self.assertLess(mute_key_at, 0)
+        self.assertLessEqual(len(hub._key_times), 64)
+        self.assertAlmostEqual(hub.first_key_after(69, 0), clock.t)
+
+    def test_mute_key_does_not_touch_volume_key_timing(self):
+        hub, out, clock = make_hub()
+        hub.activity = threading.Event()
+        hub.on_report(0x14, "cec")
+        t_vol = clock.t
+        hub.on_key("up", "remote")
+        clock.advance(0.2)
+        hub.on_report(0x15, "cec")
+        ref_before = hub.key_ref
+        hub.activity.clear()
+        clock.advance(5.0)
+        t_mute = clock.t
+        hub.on_key("mute", "remote")
+        self.assertEqual(hub.key_at, t_vol)
+        self.assertFalse(hub.key_since_report)
+        self.assertEqual(hub.key_seq, 1)
+        self.assertEqual(hub.key_ref, ref_before)
+        self.assertEqual(hub.mute_key_at, t_mute)
+        self.assertIsNone(hub.first_key_after(1, 0))
+        self.assertTrue(hub.activity.is_set())
+
+    def test_hub_emits_ka_alongside_kt_and_publisher_adds_queue_delay(self):
+        hub, out, clock = make_hub()
+        hub.on_report(0x14, "cec")
+        t_press = clock.t
+        hub.on_key("up", "remote")
+        self.assertEqual(out[-1]["kt"], int((t_press + 1.7e9) * 1000))
+        self.assertEqual(out[-1]["ka"], 0)
+        clock.advance(0.26)
+        hub.on_report(0x15, "cec")
+        self.assertEqual(out[-1]["kt"], int((t_press + 1.7e9) * 1000))
+        self.assertEqual(out[-1]["ka"], 260)
+        clock.advance(10.0)
+        hub.on_report(0x1E, "cec")
+        self.assertNotIn("kt", out[-1])
+        self.assertNotIn("ka", out[-1])
+        with tempfile.TemporaryDirectory() as d:
+            fake, rec = os.path.join(d, "luna-send"), os.path.join(d, "calls")
+            with open(fake, "w") as f:
+                f.write('#!/bin/sh\nprintf "%%s\\n" "$4" >> "%s"\nsleep 0.3\necho \'{"returnValue":true}\'\n' % rec)
+            os.chmod(fake, 0o755)
+            p = b.Publisher("com.test.app", {"ttl": 2000})
+            self.addCleanup(p.close)
+            p.luna = fake
+            p({"volume": 21, "mute": False, "raw": 21, "max": 100, "reason": "key", "kt": 123, "ka": 10})
+            self.assertTrue(wait_until(lambda: os.path.exists(rec), timeout=2.0))
+            p({"volume": 22, "mute": False, "raw": 22, "max": 100, "reason": "report", "kt": 123, "ka": 20})
+            self.assertTrue(wait_until(lambda: len(read_text(rec).splitlines()) >= 2, timeout=3.0))
+            p.close()
+            with open(rec) as f:
+                calls = [json.loads(line)["params"] for line in f]
+        self.assertNotIn("_emit_mono", calls[1])
+        self.assertEqual(calls[1]["kt"], 123)
+        self.assertGreaterEqual(calls[1]["ka"], 200)
+
+    def test_load_prctl_falls_back_to_none(self):
+        fake_lib = mock.MagicMock()
+
+        def fake_cdll(name):
+            if name == "libc.so.6":
+                raise OSError("missing")
+            return fake_lib
+
+        with mock.patch.object(b.ctypes, "CDLL", side_effect=fake_cdll):
+            fn = b._load_prctl()
+        self.assertIs(fn, fake_lib.prctl)
+
+    def test_hub_offset_cached_by_stat(self):
+        with tempfile.TemporaryDirectory() as d:
+            off = os.path.join(d, "offset")
+            with open(off, "w") as f:
+                f.write("2\n")
+            hub, _, _ = make_hub(offset_file=off)
+            real_open = open
+            opens = []
+
+            def spy_open(path, *a, **kw):
+                if path == off:
+                    opens.append(path)
+                return real_open(path, *a, **kw)
+
+            with mock.patch("builtins.open", side_effect=spy_open):
+                self.assertEqual(hub.offset(), 2)
+                self.assertEqual(hub.offset(), 2)
+                self.assertEqual(len(opens), 1)
+                with real_open(off, "w") as f:
+                    f.write("-12\n")
+                self.assertEqual(hub.offset(), -12)
+                self.assertEqual(len(opens), 2)
+                os.remove(off)
+                self.assertEqual(hub.offset(), 0)
+                with real_open(off, "w") as f:
+                    f.write("2\n")
+                self.assertEqual(hub.offset(), 2)
+                self.assertEqual(len(opens), 3)
+
+    def test_stamp_handles_month_and_year_rollover(self):
+        self.assertAlmostEqual(b.stamp("2026-12-31T23:59:59.5") + 1.0, b.stamp("2027-01-01T00:00:00.5"))
+        self.assertAlmostEqual(b.stamp("2026-01-31T23:59:59") + 1.0, b.stamp("2026-02-01T00:00:00"))
 
 
 if __name__ == "__main__":

@@ -10,7 +10,7 @@ Thanks for helping. Reports from TVs and soundbars other than the field-tested s
   | Path | Constraint |
   |---|---|
   | `backend/cec_volume_bridge.py`, `backend/ipk.py` | Python 3.6+, standard library only |
-  | `backend/*.sh`, `backend/95-cec-volume-bridge` | POSIX sh for BusyBox ash, no bashisms |
+  | `backend/*.sh`, `backend/48-cec-volume-bridge` | POSIX sh for BusyBox ash, no bashisms |
   | `app/` | ES5, no build step, no dependencies |
   | `tools/earcng.sh` | Bash 3.2+ (macOS stock bash) |
 

@@ -1,5 +1,5 @@
 #!/bin/sh
-# 95-cec-volume-bridge - webOS Homebrew Channel init.d hook (выполняется при загрузке, после 91-*).
+# 48-cec-volume-bridge - webOS Homebrew Channel init.d hook (runs after 45-launcher-poweron/47-launcher-takeover, before slow 50-* hooks).
 # Запускает cec_volume_bridge.py; штатный watcher.js (считает нажатия ТВ) останавливает.
 # Отключить: touch /home/root/cec-volume/disable     Параметры: /home/root/cec-volume/args
 # Режим: /home/root/cec-volume/ui = native -> QML-патч нативного индикатора (native-osd.sh) + --ui native

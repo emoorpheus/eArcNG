@@ -53,7 +53,7 @@ fi
 
 if command -v shellcheck >/dev/null 2>&1; then
 	run "shellcheck (bash)" shellcheck -x tools/earcng.sh tests/run-all.sh tests/test_shell.sh tests/test_installer.sh
-	run "shellcheck (POSIX sh)" shellcheck -s sh backend/95-cec-volume-bridge backend/remote-setup.sh backend/native-osd.sh tests/fixtures/luna-send
+	run "shellcheck (POSIX sh)" shellcheck -s sh backend/48-cec-volume-bridge backend/remote-setup.sh backend/native-osd.sh tests/fixtures/luna-send
 else
 	skip "shellcheck" "shellcheck not found"
 fi

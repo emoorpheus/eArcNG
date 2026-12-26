@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Интеграционный тест remote-setup.sh + 95-hook + бэкенда в "фейковом корне" с BusyBox (как на ТВ).
+# Интеграционный тест remote-setup.sh + 48-hook + бэкенда в "фейковом корне" с BusyBox (как на ТВ).
 #   BUSYBOX=/path/to/busybox tests/test_shell.sh
 set -Eeuo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -108,7 +108,7 @@ export PATH="$T/stub:$T/bb:$PATH"  # дальше - утилиты BusyBox, ка
 RS="sh $T/stage/backend/remote-setup.sh"
 
 echo "== install gates"
-nothing_installed() { test ! -e "$HOOKDIR/95-cec-volume-bridge" -a ! -e "$CEC_DIR/cec_volume_bridge.py" -a ! -e "$APP"; }
+nothing_installed() { test ! -e "$HOOKDIR/48-cec-volume-bridge" -a ! -e "$HOOKDIR/95-cec-volume-bridge" -a ! -e "$CEC_DIR/cec_volume_bridge.py" -a ! -e "$APP"; }
 if out=$(FAKE_INSTALL=fail $RS install "$T/stage" 2>&1); then rc=0; else rc=$?; fi
 check "appInstallService error -> install fails" test "$rc" != 0
 check "  ... reason shown" grep -q '"reason":"FAILED_IPKG_INSTALL"' <<<"$out"
@@ -156,7 +156,7 @@ check "eARC Volume Overlay: stock index.html back" grep -qx 'STOCK INDEX' "$OLD/
 check "  ... replaced files removed" test ! -e "$OLD/index.html.stock" -a ! -e "$OLD/overlay.js" -a ! -e "$OLD/overlay.css"
 check "  ... 'not needed' note" grep -q '^note: eARC Volume Overlay is not needed with eArcNG' <<<"$out"
 check "stock 91 hook removed" test ! -e "$HOOKDIR/91-earc-volume-overlay"
-check "95 hook installed (+x)" test -x "$HOOKDIR/95-cec-volume-bridge"
+check "48 hook installed (+x)" test -x "$HOOKDIR/48-cec-volume-bridge" -a ! -e "$HOOKDIR/95-cec-volume-bridge"
 check "stock watcher.js stopped" test "$(procs "$OLD/runtime/watcher.js")" = 0
 check "one bridge process" test "$(procs "$CEC_DIR/cec_volume_bridge.py")" = 1
 
@@ -184,7 +184,7 @@ check "offset file applied live (30-2=28)" wait_for grep -q '"volume": 28' "$RUN
 echo "== idempotent hook"
 node "$OLD/runtime/watcher.js" </dev/null >/dev/null 2>&1 &   # чужой watcher.js запущен вручную
 wait_for nprocs "$OLD/runtime/watcher.js" 1
-sh "$HOOKDIR/95-cec-volume-bridge"
+sh "$HOOKDIR/48-cec-volume-bridge"
 sleep 0.5
 check "still one bridge process" test "$(procs "$CEC_DIR/cec_volume_bridge.py")" = 1
 check "hook stops a stray stock watcher.js" wait_for nprocs "$OLD/runtime/watcher.js" 0
@@ -194,7 +194,7 @@ echo "== disable / enable / restart"
 out=$($RS disable)
 check "disable -> disabled" grep -qx disabled <<<"$out"
 check "bridge stopped" test "$(procs "$CEC_DIR/cec_volume_bridge.py")" = 0
-sh "$HOOKDIR/95-cec-volume-bridge"
+sh "$HOOKDIR/48-cec-volume-bridge"
 sleep 0.5
 check "hook respects disable flag" test "$(procs "$CEC_DIR/cec_volume_bridge.py")" = 0
 node "$OLD/runtime/watcher.js" </dev/null >/dev/null 2>&1 &
@@ -223,13 +223,20 @@ check "invalid flag rejected" test "$rc" != 0 -a "$(cat "$CEC_DIR/args")" = "$be
 check "rejection is explained" grep -q 'unrecognized arguments: --bogus' <<<"$out"
 if out=$($RS args --off 1 2>&1); then rc=0; else rc=$?; fi
 check "abbreviation --off is not silently --offset-file" test "$rc" != 0
-for bad_arg in "--ui native" "--version" "--help" "--probe"; do
+for bad_arg in "--ui native" "--ui=native" "--app-id foo" "--app-id=foo" "--pidfile=/tmp/x" "--log-file=/tmp/x" "--version" "--help" "--probe"; do
 	# shellcheck disable=SC2086
 	if out=$($RS args $bad_arg 2>&1); then rc=0; else rc=$?; fi
 	check "forbidden args flag ($bad_arg) rejected" test "$rc" != 0 -a "$(cat "$CEC_DIR/args")" = "$before"
 done
+if out=$($RS args "" 2>&1); then rc=0; else rc=$?; fi
+check "empty args item rejected" test "$rc" != 0 -a "$(cat "$CEC_DIR/args")" = "$before"
+if out=$($RS args --cec-log $'bad\rpath' 2>&1); then rc=0; else rc=$?; fi
+check "control char (CR) inside arg rejected" test "$rc" != 0 -a "$(cat "$CEC_DIR/args")" = "$before"
 if out=$($RS args --cec-log "bad path" 2>&1); then rc=0; else rc=$?; fi
 check "whitespace inside single arg rejected" test "$rc" != 0 -a "$(cat "$CEC_DIR/args")" = "$before"
+# shellcheck disable=SC2086
+out=$($RS args $BASE --no-overlay-fallback 2>&1)
+check "--no-overlay-fallback accepted in args" test -n "$(grep -x running <<<"$out")" -a -n "$(grep -- '--no-overlay-fallback' "$CEC_DIR/args")"
 echo "--bogus-flag" > "$CEC_DIR/args"
 out=$($RS restart)
 check "bad args file -> stopped" test "$(head -n1 <<<"$out")" = stopped
@@ -278,7 +285,7 @@ check "enable re-applies the patch (hook, background)" wait_for osd_state active
 echo "== native mode end-to-end (dry-run, fake getVolume: TV counter 17)"
 echo 0 > "$T/offset"
 n0=$(wc -l < "$LOGF")
-logged() { tail -n +"$((n0 + 1))" "$LOGF" | grep -q -- "$1"; }
+logged() { grep -q -- "$1" < <(tail -n +"$((n0 + 1))" "$LOGF"); }
 # shellcheck disable=SC2086
 $RS args ${BASE/ --no-audio/} >/dev/null
 check "bridge restarted in ui=native" wait_for logged 'config: ui=native'
@@ -303,6 +310,11 @@ state_is() { test "$(head -n 1 <<<"$($RS status)")" = "$1"; }
 out=$($RS status)
 check "status: qml: yes (QML compositor found)" grep -qx 'qml: yes' <<<"$out"
 check "status: qml: no without QML files (webOS 11)" grep -qx 'qml: no (no QML compositor - webOS 11 Flutter UI?)' <<<"$(QML_VIEWS=$T/no-such-dir $RS status)"
+mkdir -p "$T/partial-views/volume"
+cp "$VIEWS/volume/StarfishVolume.qml" "$T/partial-views/volume/"
+check "status: qml: no when StarfishVolumeView.qml is missing" \
+	grep -qx 'qml: no (no QML compositor - webOS 11 Flutter UI?)' <<<"$(QML_VIEWS=$T/partial-views $RS status)"
+rm -rf "$T/partial-views"
 if out=$($RS switch bogus 2>&1); then rc=0; else rc=$?; fi
 check "switch bogus rejected" test "$rc" != 0
 check "  ... usage" grep -q 'usage: switch native|overlay' <<<"$out"
@@ -377,14 +389,14 @@ rm -f "$FAKE_SM_FAIL"
 echo native > "$CEC_DIR/ui"
 kill "$(cat "$RUNDIR/cec-volume-bridge.pid")"
 wait_for test ! -f "$RUNDIR/cec-volume-bridge.pid"
-sh "$HOOKDIR/95-cec-volume-bridge"
+sh "$HOOKDIR/48-cec-volume-bridge"
 sleep 0.5
 check "hook: no automatic retry after a failure (no-native)" test "$($NO status)" = inactive
 check "  ... status explains" grep -q 'disabled after a failed attempt' <<<"$($RS status)"
 rm -f "$CEC_DIR/no-native"
 kill "$(cat "$RUNDIR/cec-volume-bridge.pid")"
 wait_for test ! -f "$RUNDIR/cec-volume-bridge.pid"
-sh "$HOOKDIR/95-cec-volume-bridge"
+sh "$HOOKDIR/48-cec-volume-bridge"
 check "hook (boot): patch applied in the background" wait_for osd_state active
 check "  ... bridge started with --ui native" test "$(procs "cec_volume_bridge.py .*--ui native")" = 1
 $RS ui overlay >/dev/null
@@ -401,7 +413,7 @@ echo "Active" > "$PWR"
 echo native > "$CEC_DIR/ui"
 kill "$(cat "$RUNDIR/cec-volume-bridge.pid")"
 wait_for test ! -f "$RUNDIR/cec-volume-bridge.pid"
-sh "$HOOKDIR/95-cec-volume-bridge"
+sh "$HOOKDIR/48-cec-volume-bridge"
 check "boot while PS5 (hdmi3) active: bridge runs" wait_for nprocs "cec_volume_bridge.py .*--ui native" 1
 sleep 1.5
 check "  ... surface-manager NOT restarted while on HDMI3" test ! -s "$FAKE_SYSTEMCTL_LOG" -a "$($NO status)" = inactive
@@ -426,7 +438,7 @@ echo "Active" > "$PWR"
 echo native > "$CEC_DIR/ui"
 kill "$(cat "$RUNDIR/cec-volume-bridge.pid")"
 wait_for test ! -f "$RUNDIR/cec-volume-bridge.pid"
-sh "$HOOKDIR/95-cec-volume-bridge"
+sh "$HOOKDIR/48-cec-volume-bridge"
 sleep 1.2
 check "standby test: still deferred while Active on HDMI3" test "$($NO status)" = inactive
 echo "Active Standby" > "$PWR"
@@ -448,13 +460,178 @@ echo "Active" > "$PWR"
 echo native > "$CEC_DIR/ui"
 kill "$(cat "$RUNDIR/cec-volume-bridge.pid")"
 wait_for test ! -f "$RUNDIR/cec-volume-bridge.pid"
-sh "$HOOKDIR/95-cec-volume-bridge"
+sh "$HOOKDIR/48-cec-volume-bridge"
 wait_for test -f "$RUNDIR/cec-volume-native-defer.pid"
 $RS disable >/dev/null
 check "disable cancels pending deferred apply" wait_for test ! -f "$RUNDIR/cec-volume-native-defer.pid"
+check "  ... no native-osd.sh process left" wait_for nprocs "native-osd.sh" 0
 echo "tld.my.customlauncher" > "$FG"
 $RS ui overlay >/dev/null
 $RS enable >/dev/null
+# Custom launchers file: CRLF, leading/trailing spaces, inline # comment
+printf '  com.example.safe  # my launcher\r\n' > "$CEC_DIR/launchers"
+echo "com.example.safe" > "$FG"
+echo "Active" > "$PWR"
+echo native > "$CEC_DIR/ui"
+kill "$(cat "$RUNDIR/cec-volume-bridge.pid")"
+wait_for test ! -f "$RUNDIR/cec-volume-bridge.pid"
+sh "$HOOKDIR/48-cec-volume-bridge"
+check "launchers CRLF/spaces/comment recognized as safe in defer" wait_long osd_state active
+rm -f "$CEC_DIR/launchers"
+$RS ui overlay >/dev/null
+# BOOT_LAUNCHER_FILE with +suffix and stock
+BOOTF=$T/boot-launcher.loaded
+printf 'com.example.boot+extra\r\n' > "$BOOTF"
+echo "com.example.boot" > "$FG"
+echo "Active" > "$PWR"
+echo native > "$CEC_DIR/ui"
+kill "$(cat "$RUNDIR/cec-volume-bridge.pid")"
+wait_for test ! -f "$RUNDIR/cec-volume-bridge.pid"
+BOOT_LAUNCHER_FILE=$BOOTF sh "$HOOKDIR/48-cec-volume-bridge"
+check "BOOT_LAUNCHER_FILE with +suffix recognized as safe" wait_long osd_state active
+$RS ui overlay >/dev/null
+printf 'stock\n' > "$BOOTF"
+echo "stock" > "$FG"
+echo "Active" > "$PWR"
+echo native > "$CEC_DIR/ui"
+kill "$(cat "$RUNDIR/cec-volume-bridge.pid")"
+wait_for test ! -f "$RUNDIR/cec-volume-bridge.pid"
+BOOT_LAUNCHER_FILE=$BOOTF sh "$HOOKDIR/48-cec-volume-bridge"
+sleep 2.2
+check "BOOT_LAUNCHER_FILE=stock is NOT treated as safe" test "$($NO status)" = inactive
+sh "$CEC_DIR/native-osd.sh" cancel
+check "  ... defer cancelled cleanly" wait_for nprocs "native-osd.sh" 0
+rm -f "$BOOTF"
+$RS ui overlay >/dev/null
+# Fail-closed JSON parsing in apply --defer (luna error, empty, nested JSON, POSIX awk fallback)
+mkdir -p "$T/luna-alt" "$T/nopy"
+for f in "$T"/stub/* "$T"/bb/*; do
+	n=${f##*/}
+	if [ "$n" != python3 ] && [ ! -e "$T/nopy/$n" ]; then ln -s "$f" "$T/nopy/$n"; fi
+done
+cat > "$T/luna-alt/luna-send" <<'EOF_LUNA'
+#!/bin/sh
+case "$*" in
+	*getPowerState*)
+		if [ "${ALT_MODE:-}" = nested ]; then
+			echo '{"returnValue":true,"extra":{"state":"Suspend"},"state":"Active"}'
+		else
+			echo '{"returnValue":true,"state":"Active"}'
+		fi ;;
+	*getForegroundAppInfo*)
+		case "${ALT_MODE:-}" in
+			fail) exit 1 ;;
+			empty) exit 0 ;;
+			nested) echo '{"returnValue":true,"appId":"youtube.leanback.v4","extra":{"appId":"com.webos.app.home"}}' ;;
+			emptydesk) echo '{"returnValue":true,"appId":""}' ;;
+		esac ;;
+	*) echo '{"returnValue":true}' ;;
+esac
+EOF_LUNA
+chmod +x "$T/luna-alt/luna-send"
+for mode in fail empty nested; do
+	echo native > "$CEC_DIR/ui"
+	PATH="$T/luna-alt:$PATH" ALT_MODE=$mode $NO apply --defer </dev/null >/dev/null 2>&1 &
+	wait_for test -f "$RUNDIR/cec-volume-native-defer.pid"
+	sleep 1.2
+	check "apply --defer fails closed on luna-send ($mode)" test "$($NO status)" = inactive
+	sh "$CEC_DIR/native-osd.sh" cancel
+	wait_for nprocs "native-osd.sh" 0
+done
+echo native > "$CEC_DIR/ui"
+PATH="$T/luna-alt:$T/nopy" ALT_MODE=nested $NO apply --defer </dev/null >/dev/null 2>&1 &
+wait_for test -f "$RUNDIR/cec-volume-native-defer.pid"
+sleep 1.2
+check "awk fallback (no python3): nested JSON stays deferred" test "$($NO status)" = inactive
+sh "$CEC_DIR/native-osd.sh" cancel
+wait_for nprocs "native-osd.sh" 0
+echo native > "$CEC_DIR/ui"
+PATH="$T/luna-alt:$T/nopy" ALT_MODE=emptydesk $NO apply --defer </dev/null >/dev/null 2>&1
+check "awk fallback (no python3): explicit empty appId applies" test "$($NO status)" = active
+$RS ui overlay >/dev/null
+rm -rf "$T/luna-alt" "$T/nopy"
+# Restore foreground app on revert and avoid hijacking a user-opened app during apply
+echo "com.webos.app.hdmi3" > "$FG"
+echo "Active" > "$PWR"
+$RS ui native >/dev/null
+echo "com.webos.app.hdmi3" > "$FG"
+echo "Active" > "$PWR"
+: > "$FAKE_LUNA_LOG"
+$RS ui overlay >/dev/null
+check "ui overlay (revert) restores foreground HDMI3" \
+	grep -qF 'luna://com.webos.applicationManager/launch {"id":"com.webos.app.hdmi3"}' "$FAKE_LUNA_LOG"
+cp "$T/stub/systemctl" "$T/systemctl.bak"
+cat > "$T/stub/systemctl" <<'EOF_SM'
+#!/bin/sh
+echo "$*" >> "$FAKE_SYSTEMCTL_LOG"
+if [ "$1" = restart ] && [ "$2" = surface-manager ] && [ -n "${FAKE_FG_FILE:-}" ] && [ -w "$FAKE_FG_FILE" ]; then
+	echo "netflix" > "$FAKE_FG_FILE"
+fi
+if [ "$1" = is-active ]; then [ ! -e "$FAKE_SM_FAIL" ]; fi
+EOF_SM
+chmod +x "$T/stub/systemctl"
+echo "com.webos.app.hdmi3" > "$FG"
+echo "Active" > "$PWR"
+: > "$FAKE_LUNA_LOG"
+$RS ui native >/dev/null
+check "restore_app does not hijack focus from newly opened netflix" not grep -q 'applicationManager/launch' "$FAKE_LUNA_LOG"
+mv "$T/systemctl.bak" "$T/stub/systemctl"
+echo "tld.my.customlauncher" > "$FG"
+$RS ui overlay >/dev/null
+# SIGUSR1 delivered to bridge on native-osd.sh apply and revert
+mkdir -p "$T/sigrun"
+cat > "$T/fake_cec_volume_bridge.py" <<'EOF_SIG'
+import os, signal, sys, time
+log_path = sys.argv[1]
+pid_path = sys.argv[2]
+def on_usr1(_sig, _frame):
+    with open(log_path, "a") as f:
+        f.write("USR1\n")
+        f.flush()
+signal.signal(signal.SIGUSR1, on_usr1)
+with open(pid_path, "w") as f:
+    f.write(str(os.getpid()) + "\n")
+while True:
+    time.sleep(0.1)
+EOF_SIG
+python3 "$T/fake_cec_volume_bridge.py" "$T/sigrun/usr1.log" "$T/sigrun/cec-volume-bridge.pid" </dev/null >/dev/null 2>&1 &
+SIGPID=$!
+wait_for test -s "$T/sigrun/cec-volume-bridge.pid"
+usr1_count() { test -f "$T/sigrun/usr1.log" && test "$(wc -l < "$T/sigrun/usr1.log" | tr -d ' ')" = "$1"; }
+RUNDIR=$T/sigrun $NO apply >/dev/null
+check "SIGUSR1 delivered to bridge on apply" wait_for usr1_count 1
+RUNDIR=$T/sigrun $NO revert >/dev/null
+check "SIGUSR1 delivered to bridge on revert" wait_for usr1_count 2
+kill "$SIGPID" 2>/dev/null || true
+wait "$SIGPID" 2>/dev/null || true
+rm -rf "$T/sigrun" "$T/fake_cec_volume_bridge.py"
+# Stale LOCK (empty dir and dead PID), stale DEFER_PID, stale SWITCH_PID
+rm -rf "${QML_TMP}.lock"
+mkdir -p "${QML_TMP}.lock"
+check "stale empty lock reclaimed by apply" sh "$CEC_DIR/native-osd.sh" apply
+$NO revert >/dev/null
+mkdir -p "${QML_TMP}.lock"
+echo 999999 > "${QML_TMP}.lock/pid"
+check "stale dead-pid lock reclaimed by apply" sh "$CEC_DIR/native-osd.sh" apply
+$NO revert >/dev/null
+sleep 10 >/dev/null 2>&1 &
+UNREL=$!
+echo "$UNREL" > "$RUNDIR/cec-volume-native-defer.pid"
+echo native > "$CEC_DIR/ui"
+check "stale/unrelated DEFER_PID ignored by status" not grep -q 'waiting for home screen' <<<"$($RS status)"
+$NO cancel
+check "cancel removes stale DEFER_PID without killing unrelated process" test ! -e "$RUNDIR/cec-volume-native-defer.pid" -a -d "/proc/$UNREL"
+echo "$UNREL" > "$RUNDIR/cec-volume-ui.pid"
+check "stale/unrelated SWITCH_PID ignored by status" test "$(head -n 1 <<<"$($RS status)")" = running
+rm -f "$RUNDIR/cec-volume-ui.pid"
+kill "$UNREL" 2>/dev/null || true
+wait "$UNREL" 2>/dev/null || true
+echo overlay > "$CEC_DIR/ui"
+# native-osd.sh check leaves no temp dir
+mkdir -p "$T/chktmp"
+TMPDIR=$T/chktmp $NO check >/dev/null
+check "native-osd.sh check leaves no temp dir" test -z "$(ls -A "$T/chktmp")"
+rm -rf "$T/chktmp"
 unset FAKE_FG_FILE FAKE_POWER_FILE DEFER_POLL DEFER_HOME_WAIT RESTORE_WAIT RESTORE_DELAY RESTORE_PAUSE
 printf '        text: LS.audioService.volume\n' >> "$VIEWS/volume/StarfishVolume.qml"
 cp "$VIEWS/volume/StarfishVolume.qml" "$T/changed.qml"
@@ -529,7 +706,7 @@ check "  ... no replaced files" test ! -e "$OLD/overlay.js" -a ! -e "$OLD/overla
 check "  ... stock 91 hook restored" test -L "$HOOKDIR/91-earc-volume-overlay"
 check "  ... stock watcher running again" wait_for nprocs "$OLD/runtime/watcher.js" 1
 check "backend removed and stopped" test ! -e "$CEC_DIR" -a "$(procs "cec_volume_bridge.py")" = 0
-check "95 hook removed" test ! -e "$HOOKDIR/95-cec-volume-bridge"
+check "48 hook removed" test ! -e "$HOOKDIR/48-cec-volume-bridge" -a ! -e "$HOOKDIR/95-cec-volume-bridge"
 
 echo "== Homebrew Channel: the app package alone -> Install / Update on the settings screen"
 # Homebrew Channel ставит IPK (бэкенд внутри, файлы 0644) через appInstallService, как здесь заглушка
@@ -559,10 +736,10 @@ check "  ... eARC Volume Overlay: stock index.html back" \
 check "  ... its 91 hook removed" test ! -e "$HOOKDIR/91-earc-volume-overlay"
 check "  ... its watcher.js stopped" wait_for nprocs "$OLD/runtime/watcher.js" 0
 check "  ... explained on stderr" \
-	grep -qxF "backend installed from the app: $VER ($CEC_DIR, hook $HOOKDIR/95-cec-volume-bridge)" "$T/activate.err"
+	grep -qxF "backend installed from the app: $VER ($CEC_DIR, hook $HOOKDIR/48-cec-volume-bridge)" "$T/activate.err"
 same_backend() { for f in cec_volume_bridge.py remote-setup.sh native-osd.sh; do cmp -s "$APP/backend/$f" "$CEC_DIR/$f" || return 1; done; }
 check "  ... files from the app package" same_backend
-check "  ... hook installed (+x)" test -x "$HOOKDIR/95-cec-volume-bridge"
+check "  ... hook installed (+x)" test -x "$HOOKDIR/48-cec-volume-bridge" -a ! -e "$HOOKDIR/95-cec-volume-bridge"
 check "  ... status: backend version" grep -qxF "backend: $VER" <<<"$out"
 check "  ... nothing to install or update" not grep -qE '^(bundled|update): ' <<<"$out"
 check "  ... one bridge process" wait_for nprocs "$CEC_DIR/cec_volume_bridge.py" 1
@@ -580,7 +757,7 @@ check "  ... explained" grep -qxF "backend updated from the app: $VER -> $VER" "
 check "  ... bridge restarted" test "$(cat "$RUNDIR/cec-volume-bridge.pid")" != "$pid1"
 check "  ... new file in place" cmp -s "$APP/backend/native-osd.sh" "$CEC_DIR/native-osd.sh"
 sh "$CEC_DIR/remote-setup.sh" disable >/dev/null 2>&1
-echo '# newest' >> "$APP/backend/95-cec-volume-bridge"
+echo '# newest' >> "$APP/backend/48-cec-volume-bridge"
 check "  ... a changed hook is an update too" grep -q '^update: ' <<<"$($HB status)"
 node "$OLD/runtime/watcher.js" </dev/null >/dev/null 2>&1 &
 wait_for nprocs "$OLD/runtime/watcher.js" 1
@@ -588,7 +765,7 @@ out=$($HB activate 2>"$T/activate.err")
 check "update while disabled: stays disabled" test "$(head -n 1 <<<"$out")" = disabled -a "$(procs "$CEC_DIR/cec_volume_bridge.py")" = 0
 check "  ... stray stock watcher.js stopped (no hook run)" wait_for nprocs "$OLD/runtime/watcher.js" 0
 check "  ... explained" grep -q 'stays disabled' "$T/activate.err"
-check "  ... new hook in place" cmp -s "$APP/backend/95-cec-volume-bridge" "$HOOKDIR/95-cec-volume-bridge"
+check "  ... new hook in place" cmp -s "$APP/backend/48-cec-volume-bridge" "$HOOKDIR/48-cec-volume-bridge"
 mkdir -p "$T/nocmp"                               # ТВ без cmp: сравнивает python3
 for f in "$T"/stub/* "$T"/bb/*; do
 	n=${f##*/}
@@ -606,6 +783,19 @@ cp "$APP/appinfo.json" "$T/other.app/"
 cp "$APP"/backend/* "$T/other.app/backend/"
 if out=$(sh "$T/other.app/backend/remote-setup.sh" activate 2>&1); then rc=0; else rc=$?; fi
 check "  ... also from another app's backend/" test "$rc" != 0 -a -n "$(grep 'activate runs from the eArcNG app package' <<<"$out")"
+# legacy 95-cec-volume-bridge -> 48-cec-volume-bridge migration
+rm -f "$HOOKDIR/48-cec-volume-bridge"
+echo '#!/bin/sh' > "$HOOKDIR/95-cec-volume-bridge"
+chmod 755 "$HOOKDIR/95-cec-volume-bridge"
+out=$($HB status)
+check "legacy 95 hook: status is disabled (not missing) and offers update" \
+	test "$(head -n 1 <<<"$out")" = disabled -a -n "$(grep '^update: ' <<<"$out")"
+out=$($HB activate 2>"$T/activate.err")
+check "  ... activate migrates to 48 hook and deletes 95 hook" \
+	test -x "$HOOKDIR/48-cec-volume-bridge" -a ! -e "$HOOKDIR/95-cec-volume-bridge"
+ln -s "$T/no-such-legacy-hook" "$HOOKDIR/95-cec-volume-bridge"
+check "backend_same detects dangling legacy 95 symlink" grep -q '^update: ' <<<"$($HB status)"
+rm -f "$HOOKDIR/95-cec-volume-bridge"
 rm -f "$TRK_DIR/disable"
 if out=$($HB activate 2>&1); then rc=0; else rc=$?; fi
 check "activate with an active trk501 refused" test "$rc" != 0 -a -n "$(grep 'trk501 lg-soundbar-volume-osd is enabled' <<<"$out")"
@@ -616,7 +806,25 @@ if out=$($HB activate 2>&1); then rc=0; else rc=$?; fi
 check "incomplete app package refused" test "$rc" != 0 -a -n "$(grep 'the app package has no cec_volume_bridge.py' <<<"$out")"
 out=$(: | sh "$CEC_DIR/remote-setup.sh" uninstall)
 check "uninstall after Homebrew Channel install: app and backend gone" \
-	test -n "$(grep -x uninstalled <<<"$out")" -a ! -e "$APP" -a ! -e "$CEC_DIR" -a ! -e "$HOOKDIR/95-cec-volume-bridge"
+	test -n "$(grep -x uninstalled <<<"$out")" -a ! -e "$APP" -a ! -e "$CEC_DIR" -a ! -e "$HOOKDIR/48-cec-volume-bridge" -a ! -e "$HOOKDIR/95-cec-volume-bridge"
+
+echo "== uninstall while apply --defer is waiting"
+mkdir -p "$CEC_DIR" "$HOOKDIR"
+cp "$T/stage/backend/"* "$CEC_DIR/"
+chmod 755 "$CEC_DIR/remote-setup.sh" "$CEC_DIR/native-osd.sh" "$CEC_DIR/cec_volume_bridge.py"
+cp "$T/stage/backend/48-cec-volume-bridge" "$HOOKDIR/48-cec-volume-bridge"
+chmod 755 "$HOOKDIR/48-cec-volume-bridge"
+echo native > "$CEC_DIR/ui"
+echo "com.webos.app.hdmi3" > "$T/u-fg.txt"
+echo "Active" > "$T/u-pwr.txt"
+FAKE_FG_FILE=$T/u-fg.txt FAKE_POWER_FILE=$T/u-pwr.txt DEFER_POLL=1 DEFER_HOME_WAIT=2 \
+	sh "$CEC_DIR/native-osd.sh" apply --defer </dev/null >/dev/null 2>&1 &
+wait_for test -f "$RUNDIR/cec-volume-native-defer.pid"
+out=$(: | sh "$CEC_DIR/remote-setup.sh" uninstall)
+check "uninstall during --defer succeeds" grep -qx uninstalled <<<"$out"
+check "  ... defer pidfile removed" test ! -f "$RUNDIR/cec-volume-native-defer.pid"
+check "  ... no native-osd.sh process left" wait_for nprocs "native-osd.sh" 0
+rm -f "$T/u-fg.txt" "$T/u-pwr.txt"
 
 echo
 if [ "$FAILS" -eq 0 ]; then echo "shell integration: ALL PASSED"; else echo "shell integration: $FAILS FAILED"; exit 1; fi

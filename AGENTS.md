@@ -19,7 +19,7 @@ Nikolay1243/Webos-EARC-Volume-Overlay (MIT): keep their copyright lines in [LICE
 | path | runs on | rules |
 |------|---------|-------|
 | `backend/cec_volume_bridge.py` | TV, root | Python 3.6+, stdlib only; `--probe`, `--print-config`, `--replay` |
-| `backend/remote-setup.sh`, `native-osd.sh`, `95-cec-volume-bridge` | TV, root | POSIX sh for BusyBox ash, no bashisms |
+| `backend/remote-setup.sh`, `native-osd.sh`, `48-cec-volume-bridge` | TV, root | POSIX sh for BusyBox ash, no bashisms |
 | `backend/ipk.py` | TV (install) and PC (tests) | Python 3 stdlib; builds the app IPK like `ares-package`, with `backend/` inside |
 | `app/` (`appinfo.json`, `index.html`, `overlay.js`, `overlay.css`, icons) | TV web app | ES5 (`var`, no arrow functions), no build step, no dependencies |
 | `tools/earcng.sh` | PC (macOS, Linux, WSL) | Bash 3.2+ (macOS stock bash): no `mapfile`, `${var,,}`, associative arrays |
@@ -28,7 +28,7 @@ Nikolay1243/Webos-EARC-Volume-Overlay (MIT): keep their copyright lines in [LICE
 | `docs/hb-description.html` | Homebrew Channel | package page (`fullDescriptionUrl`): HTML that starts with `<p>`, pictures by absolute `raw.githubusercontent.com/…/main/` URLs, no script/style/form/input/button (sanitized away) |
 | `tests/` | PC, CI | see below |
 
-On the TV: `/home/root/cec-volume/` (backend, `args`, `ui`), hook `/var/lib/webosbrew/init.d/95-cec-volume-bridge`,
+On the TV: `/home/root/cec-volume/` (backend, `args`, `ui`), hook `/var/lib/webosbrew/init.d/48-cec-volume-bridge`,
 app `/media/developer/apps/usr/palm/applications/com.github.emoorpheus.earcng`, logs
 `/tmp/cec-volume-bridge.log` (+ `.err`), `/tmp/cec-volume-ui.log` (switch from the settings screen),
 `/tmp/earcng-install.log` (app install).

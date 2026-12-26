@@ -16,7 +16,8 @@ DIR=${CEC_DIR:-/home/root/cec-volume}
 HOOKDIR=${HOOKDIR:-/var/lib/webosbrew/init.d}
 APP_BASES=${APP_BASES:-/media/developer/apps/usr/palm/applications /media/cryptofs/apps/usr/palm/applications}
 RUNDIR=${RUNDIR:-/tmp}
-HOOK=$HOOKDIR/95-cec-volume-bridge
+HOOK=$HOOKDIR/48-cec-volume-bridge
+OLD_HOOK=$HOOKDIR/95-cec-volume-bridge
 STOCK_HOOK=$HOOKDIR/91-earc-volume-overlay
 PIDFILE=$RUNDIR/cec-volume-bridge.pid
 LOG=$RUNDIR/cec-volume-bridge.log
@@ -24,8 +25,10 @@ ERR=$RUNDIR/cec-volume-bridge.err
 TRK_DIR=${TRK_DIR:-/home/root/volume-osd}     # trk501/lg-soundbar-volume-osd
 VIEWS=${QML_VIEWS:-/usr/lib/qml/WebOSCompositor/views}
 SWITCH_PID=$RUNDIR/cec-volume-ui.pid           # background ui switch from settings screen
+SWITCH_LOCK=${SWITCH_PID}.lock
 SWITCH_LOG=$RUNDIR/cec-volume-ui.log
 DEFER_PID=$RUNDIR/cec-volume-native-defer.pid  # deferred boot native-osd.sh apply waiter
+SWITCH_LOCK_HELD=0
 IPK=$RUNDIR/earcng.ipk                         # пакет приложения, собирается при установке (backend/ipk.py)
 INSTALL_LOG=$RUNDIR/earcng-install.log         # ответы appInstallService
 INSTALL_WAIT=${INSTALL_WAIT:-120}              # с: установка приложения
@@ -110,7 +113,9 @@ stop_bridge() {
 			sleep 1
 			n=$((n + 1))
 		done
-		kill -9 "$pid" 2>/dev/null || true
+		if kill -0 "$pid" 2>/dev/null && tr '\0' ' ' 2>/dev/null < "/proc/$pid/cmdline" | grep -q cec_volume_bridge; then
+			kill -9 "$pid" 2>/dev/null || true
+		fi
 	fi
 	rm -f "$PIDFILE"
 }
@@ -135,7 +140,7 @@ app_ready() { # $1 - app/ dir from archive, $2 - version, $3 - backend/: files m
 	dir=$(find_app "$APP_ID") || return 1
 	python3 "$IPKPY" same "$1" "$dir" "$3" || return 1
 	ver_re=$(printf '%s' "$2" | sed 's/\./\\./g')
-	luna luna://com.webos.applicationManager/getAppInfo "{\"id\":\"$APP_ID\"}" | grep -q "\"version\" *: *\"$ver_re\""
+	luna luna://com.webos.applicationManager/getAppInfo "{\"id\":\"$APP_ID\"}" | grep -q "\"version\"[[:space:]]*:[[:space:]]*\"$ver_re\""
 }
 
 install_app() { # $1 - каталог app/, $2 - backend/ из архива: собрать IPK (бэкенд внутри) и поставить (как ares-install)
@@ -153,9 +158,9 @@ install_app() { # $1 - каталог app/, $2 - backend/ из архива: с�
 	while [ "$n" -lt "$INSTALL_WAIT" ]; do
 		sleep 1
 		n=$((n + 1))
-		if grep -qE '"errorCode" *: *(-?[1-9]|"[^"])|"returnValue" *: *false' "$INSTALL_LOG"; then
+		if grep -qE '"errorCode"[[:space:]]*:[[:space:]]*(-?[1-9]|"[^"])|"returnValue"[[:space:]]*:[[:space:]]*false' "$INSTALL_LOG"; then
 			result=failed
-		elif grep -qE '"state" *: *"installed"|"statusValue" *: *30[,}]' "$INSTALL_LOG" || app_ready "$src" "$ver" "$bsrc"; then
+		elif grep -qE '"state"[[:space:]]*:[[:space:]]*"installed"|"statusValue"[[:space:]]*:[[:space:]]*30[[:space:],}]' "$INSTALL_LOG" || app_ready "$src" "$ver" "$bsrc"; then
 			result=ok
 		elif ! proc_alive "$lpid"; then
 			result=failed           # luna-send завершился без "installed", приложения нет
@@ -169,7 +174,7 @@ install_app() { # $1 - каталог app/, $2 - backend/ из архива: с�
 	kill "$lpid" 2>/dev/null || true
 	wait "$lpid" 2>/dev/null || true
 	if [ "$result" != ok ]; then
-		grep -oE '"(errorCode|errorText|reason|state)" *: *("[^"]*"|-?[0-9]+)' "$INSTALL_LOG" 2>/dev/null | tail -n 4 >&2 || true
+		grep -oE '"(errorCode|errorText|reason|state)"[[:space:]]*:[[:space:]]*("[^"]*"|-?[0-9]+)' "$INSTALL_LOG" 2>/dev/null | tail -n 4 >&2 || true
 		die "the eArcNG app was not installed (appInstallService log: $INSTALL_LOG, package: $IPK)"
 	fi
 	rm -f "$IPK"
@@ -202,17 +207,22 @@ restore_old_app() { # index.html eARC Volume Overlay заменён (есть in
 
 install_file() { # atomic copy with 0755 permissions ($1 = src, $2 = dst)
 	tmp="$2.tmp.$$"
-	cp "$1" "$tmp"
-	chmod 755 "$tmp"
-	mv -f "$tmp" "$2"
+	if cp "$1" "$tmp" && chmod 755 "$tmp" && mv -f "$tmp" "$2"; then
+		return 0
+	fi
+	rm -f "$tmp"
+	return 1
 }
+
+has_hook() { [ -f "$HOOK" ] || [ -f "$OLD_HOOK" ]; }
 
 install_backend() { # $1 - directory with backend files (archive or app package backend/)
 	mkdir -p "$DIR" "$HOOKDIR"
 	for f in cec_volume_bridge.py remote-setup.sh native-osd.sh; do
 		install_file "$1/$f" "$DIR/$f"
 	done
-	install_file "$1/95-cec-volume-bridge" "$HOOK"
+	install_file "$1/48-cec-volume-bridge" "$HOOK"
+	rm -f "$OLD_HOOK"
 }
 
 bridge_version() { # VERSION из cec_volume_bridge.py (без запуска python)
@@ -231,12 +241,18 @@ backend_same() { # $1 - backend/ пакета приложения: устано
 	for f in cec_volume_bridge.py remote-setup.sh native-osd.sh; do
 		same_file "$1/$f" "$DIR/$f" || return 1
 	done
-	same_file "$1/95-cec-volume-bridge" "$HOOK"
+	same_file "$1/48-cec-volume-bridge" "$HOOK" && [ ! -e "$OLD_HOOK" ] && [ ! -L "$OLD_HOOK" ]
 }
 
 start_bridge() {
 	rm -f "$DIR/disable"
-	EARCNG_APPLY_NOW=${1:-} sh "$HOOK"
+	if [ -f "$HOOK" ]; then
+		EARCNG_APPLY_NOW=${1:-} sh "$HOOK"
+	elif [ -f "$OLD_HOOK" ]; then
+		EARCNG_APPLY_NOW=${1:-} sh "$OLD_HOOK"
+	else
+		die "init hook not installed"
+	fi
 }
 
 ui_mode() {
@@ -262,10 +278,106 @@ switch_pid() {
 	return 1
 }
 
+write_pid_atomic() {
+	_target=$1
+	_tmp="${_target}.tmp.$$"
+	if printf '%s\n' "$$" > "$_tmp" && mv -f "$_tmp" "$_target"; then
+		return 0
+	fi
+	rm -f "$_tmp"
+	return 1
+}
+
+pid_is_remote_setup() {
+	case ${1:-} in '' | *[!0-9]*) return 1 ;; esac
+	tr '\0' ' ' 2>/dev/null < "/proc/$1/cmdline" | grep -qF remote-setup.sh
+}
+
+acquire_switch_lock() {
+	_waited=0
+	while :; do
+		if mkdir "$SWITCH_LOCK" 2>/dev/null; then
+			if write_pid_atomic "$SWITCH_LOCK/pid"; then
+				SWITCH_LOCK_HELD=1
+				return 0
+			fi
+			rm -rf "$SWITCH_LOCK"
+			return 1
+		fi
+		_lpid=$(cat "$SWITCH_LOCK/pid" 2>/dev/null || true)
+		if [ -z "$_lpid" ]; then
+			sleep 1
+			_lpid=$(cat "$SWITCH_LOCK/pid" 2>/dev/null || true)
+		fi
+		if pid_is_remote_setup "$_lpid"; then
+			if [ "$_waited" -lt 3 ]; then
+				sleep 1
+				_waited=$((_waited + 1))
+				continue
+			fi
+			return 1
+		fi
+		_stale="${SWITCH_LOCK}.stale.$$"
+		if mv "$SWITCH_LOCK" "$_stale" 2>/dev/null; then
+			_spid=$(cat "$_stale/pid" 2>/dev/null || true)
+			if pid_is_remote_setup "$_spid"; then
+				if [ ! -e "$SWITCH_LOCK" ]; then
+					mv "$_stale" "$SWITCH_LOCK" 2>/dev/null || rm -rf "$_stale"
+				else
+					rm -rf "$_stale"
+				fi
+				if [ "$_waited" -lt 3 ]; then
+					sleep 1
+					_waited=$((_waited + 1))
+					continue
+				fi
+				return 1
+			fi
+			rm -rf "$_stale"
+			if mkdir "$SWITCH_LOCK" 2>/dev/null; then
+				if write_pid_atomic "$SWITCH_LOCK/pid"; then
+					SWITCH_LOCK_HELD=1
+					return 0
+				fi
+				rm -rf "$SWITCH_LOCK"
+				return 1
+			fi
+		fi
+		if [ "$_waited" -lt 3 ]; then
+			sleep 1
+			_waited=$((_waited + 1))
+			continue
+		fi
+		return 1
+	done
+}
+
+release_switch_lock() {
+	if [ "${SWITCH_LOCK_HELD:-0}" = 1 ] && [ "$(cat "$SWITCH_LOCK/pid" 2>/dev/null || true)" = "$$" ]; then
+		rm -rf "$SWITCH_LOCK"
+	fi
+	SWITCH_LOCK_HELD=0
+}
+
+guard_not_switching() {
+	if switch_pid >/dev/null; then
+		die "the indicator is being switched - try again in a minute"
+	fi
+}
+
+pid_is_defer() {
+	case ${1:-} in '' | *[!0-9]*) return 1 ;; esac
+	cmd=$(tr '\0' ' ' 2>/dev/null < "/proc/$1/cmdline" || true)
+	case $cmd in
+		*native-osd.sh*--defer*) return 0 ;;
+	esac
+	return 1
+}
+
 defer_pid() {
 	dpid=$(cat "$DEFER_PID" 2>/dev/null || true)
 	case $dpid in '' | *[!0-9]*) return 1 ;; esac
-	if tr '\0' ' ' 2>/dev/null < "/proc/$dpid/cmdline" | grep -qF native-osd.sh; then
+	if pid_is_defer "$dpid"; then
 		echo "$dpid"
 		return 0
 	fi
@@ -278,12 +390,27 @@ stop_defer() {
 	fi
 	if dpid=$(defer_pid); then
 		kill "$dpid" 2>/dev/null || true
-		rm -f "$DEFER_PID"
+		n=0
+		while kill -0 "$dpid" 2>/dev/null && [ "$n" -lt 3 ]; do
+			sleep 1
+			n=$((n + 1))
+		done
+		if kill -0 "$dpid" 2>/dev/null && pid_is_defer "$dpid"; then
+			kill -9 "$dpid" 2>/dev/null || true
+		fi
+		if [ "$(cat "$DEFER_PID" 2>/dev/null || true)" = "$dpid" ]; then
+			rm -f "$DEFER_PID"
+		fi
+	elif [ -e "$DEFER_PID" ]; then
+		dpid=$(cat "$DEFER_PID" 2>/dev/null || true)
+		if ! pid_is_defer "$dpid"; then
+			rm -f "$DEFER_PID"
+		fi
 	fi
 }
 
 cmd_status() {
-	if [ ! -f "$DIR/cec_volume_bridge.py" ] || [ ! -f "$HOOK" ]; then
+	if [ ! -f "$DIR/cec_volume_bridge.py" ] || ! has_hook; then
 		state=missing
 	elif switch_pid >/dev/null; then
 		state=switching
@@ -317,7 +444,7 @@ cmd_status() {
 	else
 		echo "ui: overlay"
 	fi
-	if [ -f "$VIEWS/volume/StarfishVolume.qml" ]; then
+	if [ -f "$VIEWS/volume/StarfishVolume.qml" ] && [ -f "$VIEWS/StarfishVolumeView.qml" ]; then
 		echo "qml: yes"
 	else
 		echo "qml: no (no QML compositor - webOS 11 Flutter UI?)"
@@ -353,19 +480,23 @@ cmd_args() {
 		echo "args: $(cat "$DIR/args" 2>/dev/null || true)"
 		return 0
 	fi
-	[ -f "$DIR/cec_volume_bridge.py" ] || die "backend not installed"
+	if [ ! -f "$DIR/cec_volume_bridge.py" ] || ! has_hook; then
+		die "backend not installed"
+	fi
+	guard_not_switching
 	if [ "$1" = --clear ]; then
 		[ $# -eq 1 ] || die "--clear takes no other flags"
 		: > "$DIR/args"
 	else
 		nl='
 '
+		cr=$(printf '\r')
 		for a in "$@"; do
 			case $a in
-				*' '* | *'	'* | *"$nl"*)
-					die "options in args cannot contain spaces or newlines: $a"
+				'' | *[[:cntrl:]]* | *' '* | *'	'* | *"$nl"* | *"$cr"*)
+					die "options in args cannot be empty or contain spaces or control characters: $a"
 					;;
-				-h | --help | --version | --probe | --print-config | --replay | --replay=* | --replay-speed | --replay-speed=* | --exit-after | --exit-after=* | --ui | --ui=* | --pidfile | --pidfile=* | --log-file | --log-file=*)
+				-h | --help | --version | --probe | --print-config | --replay | --replay=* | --replay-speed | --replay-speed=* | --exit-after | --exit-after=* | --ui | --ui=* | --app-id | --app-id=* | --pidfile | --pidfile=* | --log-file | --log-file=*)
 					die "flag '$a' cannot be saved in args (use 'ui' for display mode)"
 					;;
 			esac
@@ -395,8 +526,11 @@ restart_if_enabled() {
 }
 
 cmd_ui() {
-	if [ ! -f "$DIR/cec_volume_bridge.py" ] || [ ! -f "$DIR/native-osd.sh" ]; then
+	if [ ! -f "$DIR/cec_volume_bridge.py" ] || [ ! -f "$DIR/native-osd.sh" ] || ! has_hook; then
 		die "backend not installed"
+	fi
+	if [ -n "${1:-}" ] && [ -z "${EARCNG_REOPEN:-}" ]; then
+		guard_not_switching
 	fi
 	case ${1:-} in
 		'')
@@ -422,12 +556,12 @@ cmd_ui() {
 			fi
 			;;
 		overlay)
-			echo overlay > "$DIR/ui"
 			stop_defer
 			if [ "$(native_state)" = active ]; then
 				echo "reverting: the TV interface (surface-manager) restarts, open apps close"
 				sh "$DIR/native-osd.sh" revert
 			fi
+			echo overlay > "$DIR/ui"
 			;;
 		*) die "usage: ui [native|overlay]" ;;
 	esac
@@ -440,10 +574,17 @@ cmd_switch() {
 	# т.к. перезапуск surface-manager закрывает окно приложения. Пока идёт, status пишет "switching".
 	mode=${1:-}
 	case $mode in native | overlay) ;; *) die "usage: switch native|overlay" ;; esac
-	if [ ! -f "$DIR/cec_volume_bridge.py" ] || [ ! -f "$DIR/native-osd.sh" ]; then
+	if [ ! -f "$DIR/cec_volume_bridge.py" ] || [ ! -f "$DIR/native-osd.sh" ] || ! has_hook; then
 		die "backend not installed"
 	fi
 	problem=
+	acquire_switch_lock || {
+		cmd_status
+		return 0
+	}
+	trap 'release_switch_lock' EXIT
+	trap 'release_switch_lock; exit 130' INT
+	trap 'release_switch_lock; exit 143' TERM
 	if switch_pid >/dev/null; then
 		cmd_status
 		return 0
@@ -466,27 +607,46 @@ cmd_switch() {
 		return 0
 	fi
 	if command -v setsid >/dev/null 2>&1; then run="setsid"; else run="nohup"; fi
+	rm -f "$SWITCH_PID"
 	# EARCNG_REOPEN: по окончании экран настроек открывается снова (reopen_settings)
 	EARCNG_REOPEN=1 $run sh "$0" ui "$mode" </dev/null >"$SWITCH_LOG" 2>&1 &
-	echo $! > "$SWITCH_PID"
+	cpid=$!
+	# Only seed SWITCH_PID if the child has not already written its real PID
+	(set -C; printf '%s\n' "$cpid" > "$SWITCH_PID") 2>/dev/null || true
+	release_switch_lock
+	trap - EXIT INT TERM
 	cmd_status
 }
 
 reopen_settings() { # $1 - режим. surface-manager перезапускался - окно экрана настроек закрыто
+	mode=$1
+	case $mode in native | overlay) ;; *) return 0 ;; esac
 	# переключение закончено: status снова "running", а не "switching"
 	if [ "$(cat "$SWITCH_PID" 2>/dev/null || true)" = "$$" ]; then rm -f "$SWITCH_PID"; fi
+	pwr=$(luna luna://com.webos.service.tvpower/power/getPowerState '{}' \
+		| sed -n 's/.*"state"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)
+	if [ -n "$pwr" ] && [ "$pwr" != Active ]; then
+		echo "settings screen not reopened (TV in standby: $pwr)"
+		return 0
+	fi
 	# интерфейс ТВ поднялся, когда на переднем плане есть приложение (лаунчер)
 	n=0
 	while [ "$n" -lt "$REOPEN_WAIT" ]; do
-		if luna luna://com.webos.applicationManager/getForegroundAppInfo '{}' | grep -q '"appId" *: *"[^"]'; then break; fi
+		if luna luna://com.webos.applicationManager/getForegroundAppInfo '{}' | grep -q '"appId"[[:space:]]*:[[:space:]]*"[^"]'; then break; fi
 		sleep 1
 		n=$((n + 1))
 	done
 	sleep "$REOPEN_DELAY"
+	pwr=$(luna luna://com.webos.service.tvpower/power/getPowerState '{}' \
+		| sed -n 's/.*"state"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)
+	if [ -n "$pwr" ] && [ "$pwr" != Active ]; then
+		echo "settings screen not reopened (TV in standby: $pwr)"
+		return 0
+	fi
 	n=0
 	while [ "$n" -lt "$REOPEN_TRIES" ]; do
-		if luna luna://com.webos.applicationManager/launch "{\"id\":\"$APP_ID\",\"params\":{\"switched\":\"$1\"}}" \
-			| grep -q '"returnValue" *: *true'; then
+		if luna luna://com.webos.applicationManager/launch "{\"id\":\"$APP_ID\",\"params\":{\"switched\":\"$mode\"}}" \
+			| grep -q '"returnValue"[[:space:]]*:[[:space:]]*true'; then
 			echo "settings screen reopened"
 			return 0
 		fi
@@ -518,9 +678,10 @@ cmd_install() {
 	if find_app "$OLD_APP_ID" >/dev/null; then
 		echo "note: eARC Volume Overlay is not needed with eArcNG (its watcher.js is off) - you can remove it in Homebrew Channel"
 	fi
+	stop_defer
 	stop_bridge
 	start_bridge
-	sleep 2
+	wait_bridge
 	echo "installed: backend $DIR, hook $HOOK, app $(find_app "$APP_ID")"
 	cmd_status
 }
@@ -533,7 +694,7 @@ cmd_activate() {
 	if [ "${src##*/}" != backend ] || [ "${app##*/}" != "$APP_ID" ] || [ ! -f "$app/appinfo.json" ]; then
 		die "activate runs from the eArcNG app package: <app>/backend/remote-setup.sh activate"
 	fi
-	for f in cec_volume_bridge.py native-osd.sh 95-cec-volume-bridge; do
+	for f in cec_volume_bridge.py native-osd.sh 48-cec-volume-bridge; do
 		[ -f "$src/$f" ] || die "the app package has no $f - reinstall the eArcNG app"
 	done
 	[ "$(id -u)" = 0 ] || [ -n "${CEC_ALLOW_NONROOT:-}" ] || die "run as root"
@@ -553,6 +714,7 @@ cmd_activate() {
 	else
 		echo "backend installed from the app: $(bridge_version "$DIR/cec_volume_bridge.py") ($DIR, hook $HOOK)"
 	fi
+	stop_defer
 	if [ -e "$DIR/disable" ]; then
 		echo "the bridge stays disabled (Enable on the settings screen)"
 	else
@@ -565,14 +727,35 @@ cmd_activate() {
 cmd_uninstall() {
 	if pid=$(switch_pid); then
 		kill "$pid" 2>/dev/null || true
+		n=0
+		while kill -0 "$pid" 2>/dev/null && [ "$n" -lt 3 ]; do
+			sleep 1
+			n=$((n + 1))
+		done
 		rm -f "$SWITCH_PID"
 	fi
 	stop_defer
-	for pid in $(proc_find "*$DIR/native-osd.sh*"); do
+	npids=$(proc_find "*$DIR/native-osd.sh*")
+	for pid in $npids; do
 		kill "$pid" 2>/dev/null || true
 	done
+	n=0
+	while [ "$n" -lt 3 ]; do
+		still=0
+		for pid in $npids; do
+			if kill -0 "$pid" 2>/dev/null; then still=1; break; fi
+		done
+		[ "$still" = 0 ] && break
+		sleep 1
+		n=$((n + 1))
+	done
+	for pid in $npids; do
+		if kill -0 "$pid" 2>/dev/null && tr '\0' ' ' 2>/dev/null < "/proc/$pid/cmdline" | grep -qF "$DIR/native-osd.sh"; then
+			kill -9 "$pid" 2>/dev/null || true
+		fi
+	done
 	stop_bridge
-	rm -f "$HOOK"
+	rm -f "$HOOK" "$OLD_HOOK"
 	if [ "$(native_state)" = active ]; then
 		sh "$DIR/native-osd.sh" revert || true
 	fi
@@ -598,15 +781,17 @@ case ${1:-status} in
 		cmd_status
 		;;
 	enable)
-		if [ ! -f "$DIR/cec_volume_bridge.py" ] || [ ! -f "$HOOK" ]; then
+		if [ ! -f "$DIR/cec_volume_bridge.py" ] || ! has_hook; then
 			die "backend not installed"
 		fi
+		guard_not_switching
 		stop_stock_watcher
 		start_bridge 1
 		wait_bridge
 		cmd_status
 		;;
 	disable)
+		guard_not_switching
 		mkdir -p "$DIR"
 		touch "$DIR/disable"
 		stop_defer
@@ -620,9 +805,10 @@ case ${1:-status} in
 		cmd_status
 		;;
 	restart)
-		if [ ! -f "$DIR/cec_volume_bridge.py" ] || [ ! -f "$HOOK" ]; then
+		if [ ! -f "$DIR/cec_volume_bridge.py" ] || ! has_hook; then
 			die "backend not installed"
 		fi
+		guard_not_switching
 		stop_bridge
 		start_bridge
 		wait_bridge
@@ -644,7 +830,7 @@ case ${1:-status} in
 		shift
 		if [ -n "${EARCNG_REOPEN:-}" ]; then
 			# background switch from settings screen: record actual PID (in case setsid forked) and reopen on any outcome
-			echo "$$" > "$SWITCH_PID"
+			write_pid_atomic "$SWITCH_PID" || true
 			set +e
 			(
 				set -e
